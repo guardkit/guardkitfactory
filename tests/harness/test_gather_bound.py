@@ -272,3 +272,80 @@ def test_paginated_read_truncation_preserves_whole_lines_and_truthful_offsets() 
     assert result.end_line == 2
     assert result.next_offset == 2
     assert result.total_lines == 4
+
+
+# ---------------------------------------------------------------------------
+# Binary reads over the cap (23 November 2026, ai-transition
+# docs/designs/end-review-refused-call-2026-11-23.md): the end reviews of
+# FEAT-D925 and FEAT-B15C were refused by the model server after a logo PNG's
+# base64 was cut at the cap and the text marker (with its em dash) appended.
+# ---------------------------------------------------------------------------
+def _png(size: int) -> bytes:
+    """A real PNG header followed by filler, ``size`` bytes in all."""
+    head = b"\x89PNG\r\n\x1a\n"
+    return head + bytes((i * 7) % 256 for i in range(size - len(head)))
+
+
+class TestBinaryReadsOverTheCap:
+    def test_a_picture_over_the_cap_reaches_the_model_whole_and_decodable(
+        self, tmp_path: Path
+    ) -> None:
+        import base64
+
+        data = _png(11_443)  # the size of the live appmilla-icon-A.png
+        (tmp_path / "logo.png").write_bytes(data)
+        backend = build_autobuild_backend(tmp_path, max_tool_result_chars=12_000)
+
+        result = backend.read(str(tmp_path / "logo.png"))
+
+        content = result.file_data["content"]
+        assert result.error is None
+        assert result.file_data["encoding"] == "base64"
+        assert len(content) == 15_260
+        assert content.isascii()
+        assert base64.b64decode(content, validate=True) == data
+
+    def test_another_binary_over_the_cap_is_one_plain_line_not_cut_data(
+        self, tmp_path: Path
+    ) -> None:
+        (tmp_path / "cv.pdf").write_bytes(b"%PDF-1.7\n" + b"\x00\x01" * 20_000)
+        backend = build_autobuild_backend(tmp_path, max_tool_result_chars=12_000)
+
+        result = backend.read(str(tmp_path / "cv.pdf"))
+
+        assert result.file_data is None
+        assert "cv.pdf" in result.error
+        assert "application/pdf" in result.error
+        assert "was not attached" in result.error
+        assert "truncated" not in result.error
+
+    def test_a_binary_under_the_cap_is_untouched(self) -> None:
+        small = ReadResult(error=None, file_data={"content": "QUJD", "encoding": "base64"})
+        inner = MagicMock()
+        inner.read = MagicMock(return_value=small)
+
+        assert TruncatingBackend(inner, max_chars=1000).read("cv.pdf") is small
+
+    def test_the_async_read_treats_a_picture_the_same(self) -> None:
+        big = ReadResult(error=None, file_data={"content": "A" * 5000, "encoding": "base64"})
+        inner = MagicMock()
+        inner.aread = AsyncMock(return_value=big)
+
+        result = asyncio.run(TruncatingBackend(inner, max_chars=800).aread(file_path="x.png"))
+
+        assert result is big
+
+    def test_text_reads_are_cut_exactly_as_before(self) -> None:
+        """Only base64 reads changed: a text read without line numbers is still
+        its first ``max_chars`` characters plus the same marker."""
+        from guardkitfactory.harness.backend_config import _truncate_text
+
+        text = "é" * 3000  # non-ASCII text is still text
+        inner = MagicMock()
+        inner.read = MagicMock(
+            return_value=ReadResult(error=None, file_data={"content": text, "encoding": "utf-8"})
+        )
+
+        result = TruncatingBackend(inner, max_chars=1000).read("notes.png.txt")
+
+        assert result.file_data["content"] == _truncate_text(text, 1000, what="file content")[0]

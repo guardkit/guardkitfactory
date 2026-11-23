@@ -158,6 +158,7 @@ import atexit
 import dataclasses
 import hashlib
 import logging
+import mimetypes
 import os
 import re
 import shutil
@@ -226,6 +227,45 @@ def _truncate_text(text: str, limit: int, *, what: str) -> tuple[str, bool]:
     return text[:limit] + marker, True
 
 
+def _read_path(args: tuple[Any, ...], kwargs: Mapping[str, Any]) -> str:
+    """The path a ``read``/``aread`` call names (its first argument)."""
+    path = args[0] if args else kwargs.get("file_path", "")
+    return str(path or "")
+
+
+def _binary_over_cap(result: Any, path: str, encoded_chars: int) -> Any:
+    """A binary read over the cap: a picture whole, anything else as one plain line.
+
+    23 November 2026 (ai-transition docs/designs/end-review-refused-call-2026-11-23.md):
+    cutting a picture's base64 and appending the text marker made data the model
+    server cannot decode, and the end reviews of FEAT-D925 and FEAT-B15C were
+    refused ("string argument should contain only ASCII characters") on the
+    project's logos. A picture costs the model picture tokens set by its size
+    in pixels, not by the length of its encoding, so it is passed whole. Any
+    other binary file (a PDF, a Word file) over the cap is not attached: the
+    tool answers with one line saying so, never with cut data.
+    """
+    mime = mimetypes.guess_type(path or "file")[0] or "application/octet-stream"
+    if mime.startswith("image/"):
+        return result
+    size = encoded_chars * 3 // 4
+    name = path or "this file"
+    try:
+        return dataclasses.replace(
+            result,
+            file_data=None,
+            error=(
+                f"{name} ({mime}, about {size:,} bytes) was not attached: binary "
+                "files over the read limit are not shown whole or in part. Use a "
+                "command to look inside it if you need to (for example pdftotext "
+                "for a PDF, unzip -l for a Word file)."
+            ),
+        )
+    except Exception as exc:  # noqa: BLE001 — never break the tool call
+        logger.debug("TruncatingBackend: binary replace failed (%s)", exc)
+        return result
+
+
 class TruncatingBackend:
     """Delegating backend wrapper that caps large tool-result payloads.
 
@@ -263,7 +303,7 @@ class TruncatingBackend:
         return getattr(self._inner, name)
 
     # -- read -------------------------------------------------------------
-    def _cap_read(self, result: Any) -> Any:
+    def _cap_read(self, result: Any, path: str = "") -> Any:
         file_data = getattr(result, "file_data", None)
         if not isinstance(file_data, dict):
             return result
@@ -272,6 +312,8 @@ class TruncatingBackend:
             return result
         if self._max_chars <= 0 or len(content) <= self._max_chars:
             return result
+        if file_data.get("encoding") == "base64":
+            return _binary_over_cap(result, path, len(content))
 
         # Keep pagination metadata truthful. Cutting arbitrary characters
         # while retaining the inner backend's end_line/next_offset makes a
@@ -311,10 +353,12 @@ class TruncatingBackend:
             return result
 
     def read(self, *args: Any, **kwargs: Any) -> Any:
-        return self._cap_read(self._inner.read(*args, **kwargs))
+        return self._cap_read(self._inner.read(*args, **kwargs), _read_path(args, kwargs))
 
     async def aread(self, *args: Any, **kwargs: Any) -> Any:
-        return self._cap_read(await self._inner.aread(*args, **kwargs))
+        return self._cap_read(
+            await self._inner.aread(*args, **kwargs), _read_path(args, kwargs)
+        )
 
     # -- execute ----------------------------------------------------------
     def _cap_execute(self, result: Any) -> Any:
