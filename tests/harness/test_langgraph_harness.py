@@ -2490,25 +2490,31 @@ def test_the_tool_using_graph_has_the_cut_off_only_and_so_does_its_helper(
 ) -> None:
     from langchain.agents.middleware import TodoListMiddleware
 
+    from guardkitfactory.harness.refused_attachments import RefusedAttachmentMiddleware
     from guardkitfactory.harness.tool_loop import ToolLoopGuardMiddleware
 
     harness = LangGraphHarness(model="ignored", backend=object())
     with patch("guardkitfactory.harness.langgraph_harness.create_deep_agent") as create:
         harness._create_agent(role="coach", cwd=tmp_path, resolved_model="m", deadline=123.0)
     kwargs = create.call_args.kwargs
-    todo, guard = kwargs["middleware"]
+    # 23 November 2026: the end review's graph also retries a refused
+    # attachment once without it (refused_attachments), and so does its helper.
+    todo, guard, refused = kwargs["middleware"]
     assert isinstance(todo, TodoListMiddleware)
     assert isinstance(guard, ToolLoopGuardMiddleware)
     assert guard.deadline == 123.0
     assert guard.limits is False
+    assert isinstance(refused, RefusedAttachmentMiddleware)
     # deepagents' general-purpose helper (the ``task`` tool) gets the same
     # cut-off: deepagents does not pass the caller's middleware on to it.
     (helper,) = kwargs["subagents"]
     assert helper["name"] == "general-purpose"
-    (helper_guard,) = helper["middleware"]
+    helper_guard, helper_refused = helper["middleware"]
     assert isinstance(helper_guard, ToolLoopGuardMiddleware)
     assert helper_guard.deadline == 123.0
     assert helper_guard.limits is False
+    assert isinstance(helper_refused, RefusedAttachmentMiddleware)
+    assert helper_refused is not refused  # each graph keeps its own state
 
     # With no cut-off the graph is built as before.
     with patch("guardkitfactory.harness.langgraph_harness.create_deep_agent") as create:

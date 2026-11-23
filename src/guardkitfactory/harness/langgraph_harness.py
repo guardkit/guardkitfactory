@@ -83,6 +83,7 @@ from guardkitfactory.harness.player_config import (
     PlayerConfigError,
     revalidate_player_config,
 )
+from guardkitfactory.harness.refused_attachments import RefusedAttachmentMiddleware
 from guardkitfactory.harness.tool_loop import ToolLoopGuardMiddleware
 
 logger = logging.getLogger(__name__)
@@ -915,9 +916,12 @@ class LangGraphHarness(HarnessAdapter):
             # helper is declared here with the same cut-off; otherwise one
             # started before the cut-off keeps using tools until the hard time
             # limit and the review is lost.
+            # 23 November 2026: a refused attachment no longer ends the review
+            # (``refused_attachments``); the helper gets its own copy.
             middleware: list[AgentMiddleware[Any, Any, Any]] = [
                 TodoListMiddleware(),
                 ToolLoopGuardMiddleware(deadline=deadline, limits=False),
+                RefusedAttachmentMiddleware(),
             ]
             return create_deep_agent(
                 model=resolved_model,
@@ -927,7 +931,8 @@ class LangGraphHarness(HarnessAdapter):
                     {
                         **GENERAL_PURPOSE_SUBAGENT,
                         "middleware": [
-                            ToolLoopGuardMiddleware(deadline=deadline, limits=False)
+                            ToolLoopGuardMiddleware(deadline=deadline, limits=False),
+                            RefusedAttachmentMiddleware(),
                         ],
                     }
                 ],
