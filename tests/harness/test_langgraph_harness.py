@@ -1979,6 +1979,7 @@ def _run_scripted_graph(
     recursion_limit: int | None = 80,
     language_servers: list[dict[str, Any]] | None = None,
     on_request: Callable[[int, dict[str, Any]], None] | None = None,
+    review_clock: bool = False,
 ) -> tuple[list[dict[str, Any]], list[Any]]:
     """Run one real graph turn; return (request bodies, harness events).
 
@@ -2062,6 +2063,7 @@ def _run_scripted_graph(
         backend=backend if backend is not None else build_autobuild_backend(worktree),
         recursion_limit=recursion_limit,
         language_servers=language_servers,
+        review_clock=review_clock,
     )
 
     async def _collect() -> list[Any]:
@@ -2568,6 +2570,99 @@ def test_the_general_purpose_helper_stops_using_tools_at_the_cut_off(
     assert [bool(body.get("tools")) for body in bodies] == [True, True, False, False]
     for final in bodies[2:]:
         assert "Tool use has ended for this answer" in json.dumps(final["messages"][-1])
+    answers = [e.text for e in events if isinstance(e, AssistantMessageEvent)]
+    assert answers[-1] == '{"verdict":"approve","findings":[]}'
+
+
+# ---------------------------------------------------------------------------
+# 24 November 2026 (ai-transition docs/designs/end-review-time-2026-11-24.md,
+# arm 2): the end review's clock. Only a harness built with
+# ``review_clock=True`` (GuardKit's end review) gets it.
+# ---------------------------------------------------------------------------
+
+
+def test_the_review_clock_is_added_only_when_asked_for(tmp_path: Path) -> None:
+    from guardkitfactory.harness.review_clock import ReviewClockMiddleware
+    from guardkitfactory.harness.tool_loop import ToolLoopGuardMiddleware
+
+    worktree = _review_worktree(tmp_path)
+    harness = LangGraphHarness(
+        model="ignored", backend=build_autobuild_backend(worktree), review_clock=True
+    )
+    with patch("guardkitfactory.harness.langgraph_harness.create_deep_agent") as create:
+        harness._create_agent(role="coach", cwd=worktree, resolved_model="m", deadline=123.0)
+    kwargs = create.call_args.kwargs
+    _todo, guard, clock, _refused = kwargs["middleware"]
+    assert isinstance(guard, ToolLoopGuardMiddleware) and guard.deadline == 123.0
+    assert isinstance(clock, ReviewClockMiddleware)
+    assert clock.deadline == 123.0
+    assert clock.command_seconds == 600  # the backend's own command limit
+    (helper,) = kwargs["subagents"]
+    _guard, helper_clock, _refused = helper["middleware"]
+    assert isinstance(helper_clock, ReviewClockMiddleware) and helper_clock is not clock
+
+    # No cut-off, or a read-only pass: no clock, even when asked for.
+    for extra in ({}, {"allowed_tools": frozenset({"read_file"}), "deadline": 123.0}):
+        with patch("guardkitfactory.harness.langgraph_harness.create_deep_agent") as create:
+            harness._create_agent(role="coach", cwd=worktree, resolved_model="m", **extra)
+        assert not any(
+            isinstance(m, ReviewClockMiddleware) for m in create.call_args.kwargs["middleware"]
+        )
+    # Not asked for: the graph is as before.
+    plain = LangGraphHarness(model="ignored", backend=build_autobuild_backend(worktree))
+    with patch("guardkitfactory.harness.langgraph_harness.create_deep_agent") as create:
+        plain._create_agent(role="coach", cwd=worktree, resolved_model="m", deadline=123.0)
+    assert len(create.call_args.kwargs["middleware"]) == 3
+
+
+@pytest.mark.parametrize("seconds_left", [3.0, -1.0])
+def test_near_the_cut_off_a_real_command_ends_by_the_cut_off(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, seconds_left: float
+) -> None:
+    """The FEFoNnc loss (23 November 2026), through the real harness and shell:
+    the reviewer asks for a long command just before the cut-off. With 3
+    seconds left it is stopped after about 3 seconds, not after its own 10
+    minutes; past the cut-off it is not started at all. Either way the result
+    ends with the time left, and the review still answers."""
+    from guardkitfactory.harness import review_clock
+
+    worktree = _review_worktree(tmp_path)
+    late = {"seconds": 0.0}
+
+    class _Clock:
+        @staticmethod
+        def monotonic() -> float:
+            return time.monotonic() + late["seconds"]
+
+        @staticmethod
+        def time() -> float:
+            return time.time()
+
+    def _just_before_the_cut_off(index: int, body: dict[str, Any]) -> None:
+        if index == 0:
+            # ``invoke`` was given 30 s: tool use stops 7.5 s before that.
+            late["seconds"] = 30 - 7.5 - seconds_left
+
+    monkeypatch.setattr(review_clock, "time", _Clock)
+    started = time.monotonic()
+    bodies, events = _run_scripted_graph(
+        monkeypatch,
+        worktree,
+        tools=_WRITE_TOOLS,
+        calls=[("execute", {"command": "touch started.txt; sleep 120; touch finished.txt"})],
+        on_request=_just_before_the_cut_off,
+        review_clock=True,
+    )
+    assert time.monotonic() - started < 30
+    assert not (worktree / "finished.txt").exists()
+    result = json.dumps(bodies[1]["messages"][-1])
+    if seconds_left > 0:
+        assert (worktree / "started.txt").exists()
+        assert "timed out after 2 seconds" in result or "timed out after 3 seconds" in result
+        assert "less than a minute left before your tool use stops" in result
+    else:
+        assert not (worktree / "started.txt").exists()
+        assert "Not run: your time for tool use is over." in result
     answers = [e.text for e in events if isinstance(e, AssistantMessageEvent)]
     assert answers[-1] == '{"verdict":"approve","findings":[]}'
 

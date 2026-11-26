@@ -65,6 +65,7 @@ from langchain_core.callbacks import BaseCallbackHandler
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AIMessage, ToolMessage
 
+from guardkitfactory.harness.backend_config import _AUTOBUILD_EXECUTE_TIMEOUT_SECONDS
 from guardkitfactory.harness.code_search_tools import (
     TOOL_NAMES as _CODE_SEARCH_TOOL_NAMES,
 )
@@ -84,6 +85,7 @@ from guardkitfactory.harness.player_config import (
     revalidate_player_config,
 )
 from guardkitfactory.harness.refused_attachments import RefusedAttachmentMiddleware
+from guardkitfactory.harness.review_clock import ReviewClockMiddleware
 from guardkitfactory.harness.tool_loop import ToolLoopGuardMiddleware
 
 logger = logging.getLogger(__name__)
@@ -788,6 +790,7 @@ class LangGraphHarness(HarnessAdapter):
         on_native_tool_event: Callable[[NativeToolEvent], None] | None = None,
         player_config: PlayerConfig | None = None,
         language_servers: Sequence[Mapping[str, Any]] | None = None,
+        review_clock: bool = False,
     ) -> None:
         self.model = model
         self.backend = backend
@@ -807,6 +810,13 @@ class LangGraphHarness(HarnessAdapter):
         # and the read-only reviewer's ``code_references``. ``None`` offers no
         # ``code_references``.
         self.language_servers = language_servers
+        # 24 November 2026 (ai-transition docs/designs/end-review-time-2026-11-24.md,
+        # arm 2): GuardKit asks for this for the end review only. Its tool
+        # results then end with the minutes left before tool use stops (in the
+        # last ten minutes only, 25 November 2026, arm 2b), and a
+        # command near the cut-off is limited to the time left
+        # (``review_clock``). It acts only with the time cut-off below.
+        self.review_clock = review_clock
         # The code tools the graph being built bound (the Player's, or the
         # Coach's); ``invoke`` takes them and stops their language servers in
         # its ``finally``.
@@ -829,6 +839,17 @@ class LangGraphHarness(HarnessAdapter):
         # iterating the harness's async generator, which is more invasive
         # than the substrate boundary contract permits.
         self._ainvoke_task: asyncio.Task[Any] | None = None
+
+    def _review_clock(self, deadline: float) -> list[AgentMiddleware[Any, Any, Any]]:
+        """A fresh clock for one graph when this harness was asked for one."""
+
+        if not self.review_clock:
+            return []
+        default = getattr(self.backend, "default", self.backend)
+        seconds = getattr(default, "_default_timeout", None)
+        if not isinstance(seconds, int) or isinstance(seconds, bool) or seconds <= 0:
+            seconds = _AUTOBUILD_EXECUTE_TIMEOUT_SECONDS
+        return [ReviewClockMiddleware(deadline, command_seconds=seconds)]
 
     def _player_backend_root(self) -> Path:
         """The folder the Player's commands run in: the backend's own."""
@@ -918,9 +939,12 @@ class LangGraphHarness(HarnessAdapter):
             # limit and the review is lost.
             # 23 November 2026: a refused attachment no longer ends the review
             # (``refused_attachments``); the helper gets its own copy.
+            # 24 November 2026: with ``review_clock`` each graph also gets its
+            # own clock (``review_clock``), with the same cut-off.
             middleware: list[AgentMiddleware[Any, Any, Any]] = [
                 TodoListMiddleware(),
                 ToolLoopGuardMiddleware(deadline=deadline, limits=False),
+                *self._review_clock(deadline),
                 RefusedAttachmentMiddleware(),
             ]
             return create_deep_agent(
@@ -932,6 +956,7 @@ class LangGraphHarness(HarnessAdapter):
                         **GENERAL_PURPOSE_SUBAGENT,
                         "middleware": [
                             ToolLoopGuardMiddleware(deadline=deadline, limits=False),
+                            *self._review_clock(deadline),
                             RefusedAttachmentMiddleware(),
                         ],
                     }
