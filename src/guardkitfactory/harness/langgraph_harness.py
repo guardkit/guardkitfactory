@@ -46,7 +46,8 @@ import os
 import time
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from contextlib import suppress
-from dataclasses import asdict, dataclass, is_dataclass
+from dataclasses import asdict, dataclass, field, is_dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal, cast
 
@@ -584,15 +585,31 @@ class PlayerLaunchRefused(LangGraphHarnessError):
         self.profile = profile
 
 
+def _utc_now() -> str:
+    """The current time in UTC, as an ISO 8601 string with milliseconds."""
+    return datetime.now(timezone.utc).isoformat(timespec="milliseconds")
+
+
 @dataclass(frozen=True)
 class NativeToolEvent:
-    """A native tool boundary captured while ``ainvoke`` is running."""
+    """A native tool or model-call boundary captured while ``ainvoke`` runs.
 
-    phase: Literal["start", "end", "error"]
+    ``start``, ``end`` and ``error`` are a tool's. ``call`` is a model call
+    starting (its payload is the number of messages sent) and ``reply`` is
+    that call's answer (5 December 2026): visible text, thinking text, the
+    names and ids of the tools it asked for, why it stopped and its token
+    counts. The conversation re-sent with each call is never carried, and a
+    tool call's arguments are carried only by that tool's ``start``. A
+    ``call`` with no ``reply`` is a call still running when the run stopped.
+    ``time`` is when the callback ran, in UTC.
+    """
+
+    phase: Literal["start", "end", "error", "call", "reply"]
     run_id: str
     parent_run_id: str | None
     tool_name: str | None
     payload: Any
+    time: str = field(default_factory=_utc_now)
 
 
 class _ModelActivityCallbackHandler(BaseCallbackHandler):
@@ -645,17 +662,119 @@ class _ModelActivityCallbackHandler(BaseCallbackHandler):
     # (ChatOpenAI / init_chat_model — the autobuild default); ``on_llm_start``
     # covers completion models; ``on_llm_new_token`` covers any streamed
     # token; ``on_llm_end`` covers the response landing.
-    def on_chat_model_start(self, *args: Any, **kwargs: Any) -> None:
+    #
+    # With an evidence sink, a model call's start and its answer are also
+    # recorded as they happen ("call" and "reply", 5 December 2026), so a run
+    # cut off at its time limit still leaves what the model said and thought.
+    def on_chat_model_start(
+        self,
+        serialized: Any = None,
+        messages: Any = None,
+        **kwargs: Any,
+    ) -> None:
         self._ping()
+        # One list of messages per prompt; the agent sends one prompt.
+        first = messages[0] if isinstance(messages, list) and messages else []
+        self._emit_call(len(first) if isinstance(first, list) else 0, kwargs)
 
-    def on_llm_start(self, *args: Any, **kwargs: Any) -> None:
+    def on_llm_start(
+        self,
+        serialized: Any = None,
+        prompts: Any = None,
+        **kwargs: Any,
+    ) -> None:
         self._ping()
+        self._emit_call(len(prompts) if isinstance(prompts, list) else 0, kwargs)
 
     def on_llm_new_token(self, *args: Any, **kwargs: Any) -> None:
         self._ping()
 
-    def on_llm_end(self, *args: Any, **kwargs: Any) -> None:
+    def on_llm_end(self, response: Any = None, **kwargs: Any) -> None:
         self._ping()
+        if self._on_native_tool_event is None:
+            return
+        try:
+            payload = self._reply_payload(response)
+        except Exception as exc:  # noqa: BLE001 -- evidence never ends a run
+            payload = {"unreadable": f"the reply could not be read: {type(exc).__name__}"}
+        self._emit_model_event("reply", payload, kwargs)
+
+    def on_llm_error(self, error: BaseException, **kwargs: Any) -> None:
+        # A call that failed has an answer too, so it is not mistaken for a
+        # call still running when the run stopped.
+        self._ping()
+        if self._on_native_tool_event is None:
+            return
+        self._emit_model_event(
+            "reply",
+            {
+                "stop_reason": "error",
+                "error": {"type": type(error).__name__, "message": str(error)},
+            },
+            kwargs,
+        )
+
+    def _emit_call(self, message_count: int, kwargs: dict[str, Any]) -> None:
+        if self._on_native_tool_event is None:
+            return
+        self._emit_model_event("call", {"messages": message_count}, kwargs)
+
+    def _emit_model_event(
+        self,
+        phase: Literal["call", "reply"],
+        payload: dict[str, Any],
+        kwargs: dict[str, Any],
+    ) -> None:
+        run_id, parent_run_id = self._correlation(kwargs)
+        self._emit_tool_event(
+            NativeToolEvent(
+                phase=phase,
+                run_id=run_id,
+                parent_run_id=parent_run_id,
+                tool_name=None,
+                payload=payload,
+            )
+        )
+
+    @classmethod
+    def _reply_payload(cls, response: Any) -> dict[str, Any]:
+        """What one model answer said, without the conversation it was sent.
+
+        The visible text and the thinking text are read by the same
+        extractors the harness uses for a run's final answer. A tool call is
+        named by its name and id only: its arguments are on that tool's
+        ``start`` event. A tool call the library could not parse never
+        reaches a tool, so its arguments and the parse error are kept here.
+        """
+        generations = getattr(response, "generations", None) or []
+        first = generations[0] if generations else []
+        generation = first[0] if isinstance(first, list) and first else None
+        message = getattr(generation, "message", None)
+        if message is None:
+            text = getattr(generation, "text", "")
+            return {"text": text if isinstance(text, str) else ""}
+        result = {"messages": [message]}
+        metadata = getattr(message, "response_metadata", None) or {}
+        info = getattr(generation, "generation_info", None) or {}
+        stop_reason = (
+            metadata.get("finish_reason")
+            or info.get("finish_reason")
+            or metadata.get("status")
+        )
+        payload: dict[str, Any] = {
+            "text": extract_last_ai_message(result) or "",
+            "thinking": extract_last_ai_reasoning(result),
+            "tool_calls": [
+                {"name": call.get("name"), "id": call.get("id")}
+                for call in getattr(message, "tool_calls", None) or []
+            ],
+            "stop_reason": stop_reason,
+            "usage": cls._evidence_payload(getattr(message, "usage_metadata", None)),
+        }
+        invalid = getattr(message, "invalid_tool_calls", None) or []
+        if invalid:
+            payload["invalid_tool_calls"] = cls._evidence_payload(invalid)
+        return payload
 
     # Tool boundaries — a long-running tool (e.g. the test-orchestrator's
     # background pytest poll) is also genuine progress, not a hang.
