@@ -486,7 +486,11 @@ def resolve_player_model_limits(model: Any, raw: str) -> BaseChatModel:
     local Chat Completions client for that alias and endpoint (the local-model
     fence; nothing falls back). The setting itself is read as far as it can
     be: what is missing or unreadable takes the standard 131,072-token context
-    and 8,192-token output, and ``"enable_thinking": false`` switches the
+    and 8,192-token output, and an unreadable setting or size is logged as one
+    warning. ``"output_tokens": null`` (5 December 2026) sends no reply limit,
+    as the builder has without the setting, so the setting can carry the
+    model's real window alone; the window is what places the conversation
+    library's summary point. ``"enable_thinking": false`` switches the
     model's thinking off. ``"thinking_token_budget": <whole number>`` (29
     October 2026, Rich: thinking on, with budgets to test) caps each step's
     thinking at that many tokens (vLLM's ``thinking_token_budget``); without it
@@ -501,17 +505,38 @@ def resolve_player_model_limits(model: Any, raw: str) -> BaseChatModel:
     ):
         reject("model must be the configured openai:<alias> string")
 
+    unreadable: list[str] = []
     try:
         limits = json.loads(raw)
     except (ValueError, TypeError):
-        limits = {}
+        limits = None
     if not isinstance(limits, dict):
+        unreadable.append(
+            "the setting is not a JSON object, so the standard 131,072-token "
+            "window and 8,192-token reply limit are used"
+        )
         limits = {}
-    sizes: dict[str, int] = {}
-    for key, standard in (("context_tokens", 131072), ("output_tokens", 8192)):
+    sizes: dict[str, int | None] = {}
+    for key, standard, allowed, meaning in (
+        ("context_tokens", 131072, "a whole number above zero", "window"),
+        ("output_tokens", 8192, "a whole number above zero or null", "reply limit"),
+    ):
         value = limits.get(key, standard)
-        sizes[key] = value if type(value) is int and value > 0 else standard
-    context_tokens, output_tokens = sizes["context_tokens"], sizes["output_tokens"]
+        if key == "output_tokens" and value is None:
+            # Written out as null: no reply limit is sent.
+            sizes[key] = None
+        elif type(value) is int and value > 0:
+            sizes[key] = value
+        else:
+            unreadable.append(
+                f"{key} is not {allowed}, so the standard {standard:,}-token "
+                f"{meaning} is used"
+            )
+            sizes[key] = standard
+    if unreadable:
+        logger.warning("GUARDKIT_PLAYER_MODEL_LIMITS: %s.", "; ".join(unreadable))
+    context_tokens = cast(int, sizes["context_tokens"])
+    output_tokens = sizes["output_tokens"]
     disable_thinking = limits.get("enable_thinking", True) is False
     budget = limits.get("thinking_token_budget")
     thinking_budget = budget if type(budget) is int and budget > 0 else None
@@ -556,6 +581,7 @@ def resolve_player_model_limits(model: Any, raw: str) -> BaseChatModel:
     profile = dict(resolved.profile or {})
     profile["max_input_tokens"] = context_tokens
     resolved.profile = cast(Any, profile)
+    # None (null in the setting) leaves the request without a reply limit.
     resolved.max_tokens = output_tokens
     if disable_thinking:
         extra_body = dict(resolved.extra_body or {})

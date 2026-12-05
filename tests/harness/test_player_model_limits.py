@@ -25,6 +25,9 @@ from .test_player_skills_graph import _backend, _collect, _scaffold
 
 LIMITS = {"model": "openai:workhorse", "context_tokens": 131072, "output_tokens": 8192}
 THINKING_OFF_LIMITS = {**LIMITS, "enable_thinking": False}
+# The value planned for release on 5 December 2026: the model's window, less room
+# for the longest reply seen, and no reply limit.
+WINDOW_NO_REPLY_LIMIT = {"context_tokens": 249000, "output_tokens": None}
 ENV = "GUARDKIT_PLAYER_MODEL_LIMITS"
 
 
@@ -70,6 +73,8 @@ def isolated(monkeypatch):
             json.dumps({**LIMITS, key: value})
             for key in ("context_tokens", "output_tokens")
             for value in (True, False, 0, -1, 131072.0, 8192.0, "8192", None)
+            # A null reply limit is readable: it means no reply limit.
+            if not (key == "output_tokens" and value is None)
         ],
     ],
 )
@@ -90,6 +95,98 @@ def test_other_numbers_from_the_carrier_are_used(monkeypatch):
     result = LangGraphHarness("openai:workhorse")._resolve_model_for_invoke("player")
     assert result.max_tokens == 4096
     assert result.profile["max_input_tokens"] == 65536
+
+
+def test_a_null_reply_limit_sends_none_and_keeps_the_window(monkeypatch, caplog):
+    # 5 December 2026: the setting can carry the model's window alone.
+    monkeypatch.setenv(ENV, json.dumps(WINDOW_NO_REPLY_LIMIT))
+    with caplog.at_level("WARNING", logger=model_config.logger.name):
+        result = LangGraphHarness("openai:workhorse")._resolve_model_for_invoke("player")
+    assert isinstance(result, ChatOpenAI)
+    assert result.max_tokens is None
+    assert result.profile["max_input_tokens"] == 249000
+    assert not caplog.records
+
+
+def test_a_null_reply_limit_replaces_a_reply_limit_the_model_was_built_with(monkeypatch):
+    monkeypatch.setenv(ENV, json.dumps(WINDOW_NO_REPLY_LIMIT))
+    model = ChatOpenAI(
+        model="workhorse",
+        base_url="http://localhost:4000/v1",
+        use_responses_api=False,
+        max_tokens=1234,
+    )
+    with patch.object(model_config, "_resolve_model_for_transport", return_value=model):
+        result = LangGraphHarness("openai:workhorse")._resolve_model_for_invoke("player")
+    assert result.max_tokens is None
+    assert result.profile["max_input_tokens"] == 249000
+
+
+@pytest.mark.parametrize(
+    ("raw", "named", "window"),
+    [
+        ("", ["not a JSON object"], 131072),
+        ("not-json", ["not a JSON object"], 131072),
+        ("null", ["not a JSON object"], 131072),
+        ("[]", ["not a JSON object"], 131072),
+        (json.dumps({**LIMITS, "context_tokens": "249000"}), ["context_tokens"], 131072),
+        (json.dumps({**LIMITS, "context_tokens": None}), ["context_tokens"], 131072),
+        (
+            json.dumps({**LIMITS, "context_tokens": 65536, "output_tokens": -1}),
+            ["output_tokens"],
+            65536,
+        ),
+        (
+            json.dumps({"context_tokens": 0, "output_tokens": 8192.0}),
+            ["context_tokens", "output_tokens"],
+            131072,
+        ),
+    ],
+)
+def test_an_unreadable_setting_logs_one_warning(monkeypatch, caplog, raw, named, window):
+    # Before 5 December 2026 an unreadable value silently meant the standard
+    # 131,072-token window and 8,192-token reply limit.
+    monkeypatch.setenv(ENV, raw)
+    with caplog.at_level("WARNING", logger=model_config.logger.name):
+        result = LangGraphHarness("openai:workhorse")._resolve_model_for_invoke("player")
+    warnings = [r for r in caplog.records if r.levelname == "WARNING"]
+    assert len(warnings) == 1
+    message = warnings[0].getMessage()
+    assert message.startswith("GUARDKIT_PLAYER_MODEL_LIMITS: ")
+    assert all(part in message for part in named)
+    assert result.profile["max_input_tokens"] == window
+    assert result.max_tokens == 8192
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        json.dumps(LIMITS),
+        json.dumps(WINDOW_NO_REPLY_LIMIT),
+        "{}",
+        '{"model":"openai:workhorse"}',
+    ],
+)
+def test_a_readable_setting_logs_nothing(monkeypatch, caplog, raw):
+    # Missing sizes are the documented fall-back, not an unreadable value.
+    monkeypatch.setenv(ENV, raw)
+    with caplog.at_level("WARNING", logger=model_config.logger.name):
+        LangGraphHarness("openai:workhorse")._resolve_model_for_invoke("player")
+    assert not caplog.records
+
+
+@pytest.mark.parametrize("role", ["coach", "specialist"])
+def test_other_roles_keep_no_window_and_no_reply_limit_with_the_setting_present(
+    monkeypatch, role
+):
+    # The end review and the per-task reviewer run in the coach's role; only the
+    # builder reads the setting, so they keep the library's 170,000-token
+    # summary point (no window known) and send no reply limit.
+    monkeypatch.setenv(ENV, json.dumps(WINDOW_NO_REPLY_LIMIT))
+    result = LangGraphHarness("openai:workhorse")._resolve_model_for_invoke(role)
+    assert isinstance(result, ChatOpenAI)
+    assert "max_input_tokens" not in (result.profile or {})
+    assert result.max_tokens is None
 
 
 @pytest.mark.parametrize(
@@ -155,7 +252,9 @@ def test_malformed_other_roles_follow_accepted_path(monkeypatch, role):
     resolve.assert_called_once_with("openai:workhorse", role=role)
 
 
-@pytest.mark.parametrize("raw", [json.dumps(THINKING_OFF_LIMITS), "not-json"])
+@pytest.mark.parametrize(
+    "raw", [json.dumps(THINKING_OFF_LIMITS), json.dumps(WINDOW_NO_REPLY_LIMIT), "not-json"]
+)
 @pytest.mark.parametrize("route", ["coach", "specialist", "synthesis"])
 def test_actual_nonplayer_requests_ignore_carrier(monkeypatch, tmp_path, raw, route):
     from .test_dcode_harness import response
@@ -403,9 +502,13 @@ def test_the_models_own_profile_is_kept(monkeypatch):
         assert result.max_tokens == 8192
 
 
-@pytest.mark.parametrize("thinking_off", [False, True], ids=["legacy", "thinking-off"])
+@pytest.mark.parametrize(
+    ("setting", "reply_limit"),
+    [(LIMITS, 8192), (THINKING_OFF_LIMITS, 8192), ({**LIMITS, "output_tokens": None}, None)],
+    ids=["legacy", "thinking-off", "no-reply-limit"],
+)
 def test_actual_dcode_graph_main_subagent_compaction_limits(
-    monkeypatch, tmp_path: Path, thinking_off: bool
+    monkeypatch, tmp_path: Path, setting: dict, reply_limit: int | None
 ):
     if sys.version_info < (3, 12) or importlib.util.find_spec("deepagents_code") is None:
         pytest.skip("dcode requires Python 3.12+ and the required dependency")
@@ -414,7 +517,8 @@ def test_actual_dcode_graph_main_subagent_compaction_limits(
     from .test_dcode_harness import response as wire_response
     from .test_dcode_harness import selected_skill_calls
 
-    monkeypatch.setenv(ENV, json.dumps(THINKING_OFF_LIMITS if thinking_off else LIMITS))
+    thinking_off = setting.get("enable_thinking") is False
+    monkeypatch.setenv(ENV, json.dumps(setting))
     repo = _scaffold(tmp_path)
     (repo / "long.txt").write_text("HISTORY_SENTINEL " * 2500)
     selected = build_player_config(
@@ -511,7 +615,12 @@ def test_actual_dcode_graph_main_subagent_compaction_limits(
     )
     assert any("SUMMARY_SENTINEL" in str(body["messages"]) for body in requests)
     for body in requests:
-        assert body["model"] == "workhorse" and body["max_completion_tokens"] == 8192
+        assert body["model"] == "workhorse"
+        if reply_limit is None:
+            # The main, nested and summary requests all go without a reply limit.
+            assert not {"max_completion_tokens", "max_tokens"}.intersection(body)
+        else:
+            assert body["max_completion_tokens"] == reply_limit
         assert not {
             "temperature", "top_p", "reasoning", "reasoning_effort", "extra_body"
         }.intersection(body)
@@ -522,6 +631,119 @@ def test_actual_dcode_graph_main_subagent_compaction_limits(
     assert models[0].profile["max_input_tokens"] == 131072
     assert models[0].root_async_client.max_retries == 2
     assert models[0]._deepagents_model_retries == 0
+    assert len(clients) == 2 and all(client.is_closed for client in clients)
+    assert harness._ainvoke_task is None
+
+
+def test_told_249000_the_real_summary_step_runs_at_211650_and_keeps_24900(
+    monkeypatch, tmp_path: Path
+):
+    """5 December 2026: told the window, the builder's conversation is summarised
+    at 85% of it (211,650 tokens), not at the library's 170,000-token fall-back,
+    and a summary keeps the newest 10% of it (24,900 tokens), not the last six
+    messages. Driven through the real dcode graph; the summary point is tested
+    against the size each reply reports."""
+    if sys.version_info < (3, 12) or importlib.util.find_spec("deepagents_code") is None:
+        pytest.skip("dcode requires Python 3.12+ and the required dependency")
+    import deepagents_code.agent as dcode_agent
+    from langchain_core.messages import HumanMessage
+
+    from .test_dcode_harness import response
+
+    monkeypatch.setenv(ENV, json.dumps(WINDOW_NO_REPLY_LIMIT))
+    repo = _scaffold(tmp_path)
+    # About 15,000 tokens of tool output per read: two are more than a summary
+    # keeps, one is less.
+    (repo / "long.txt").write_text("HISTORY_SENTINEL " * 3500)
+    selected = build_player_config(
+        cwd=repo,
+        dcode_home=os.environ["DEEPAGENTS_HOME"],
+        skills=["skills"],
+        memory=["AGENTS.md"],
+        repository_instructions=["AGENTS.md"],
+    )
+    read_long = ("read_file", {"file_path": str(repo / "long.txt"), "limit": 1000})
+    read_small = ("read_file", {"file_path": str(repo / "valid.py"), "limit": 1000})
+    # Each builder step's call and the prompt size its reply reports; the
+    # reported total adds 10 reply tokens: 211,639 is under the summary point,
+    # 211,650 is on it.
+    steps = [(read_long, 1_000), (read_long, 1_000), (read_long, 211_629), (read_small, 211_640)]
+    kinds: list[str] = []
+    requests, clients, engines = [], [], []
+
+    def exchange(request):
+        body = json.loads(request.content)
+        requests.append(body)
+        assert body["model"] == "workhorse"
+        assert not {"max_completion_tokens", "max_tokens"}.intersection(body)
+        if not body.get("tools"):
+            kinds.append("summary")
+            return response(body, text="SUMMARY_SENTINEL retained", index=len(requests))
+        kinds.append("builder")
+        step = kinds.count("builder")
+        if step <= len(steps):
+            call, tokens = steps[step - 1]
+            return response(body, call=call, tokens=tokens, index=len(requests))
+        return response(body, text="Player complete", index=len(requests))
+
+    transport = httpx.MockTransport(exchange)
+
+    def sync_builder(*args, **kwargs):
+        client = httpx.Client(transport=transport)
+        clients.append(client)
+        return client
+
+    def async_builder(*args, **kwargs):
+        client = httpx.AsyncClient(transport=transport)
+        clients.append(client)
+        return client
+
+    real_compaction = dcode_agent._create_cli_compaction_middleware
+
+    def compaction(*args, **kwargs):
+        # The summary step dcode puts in the builder's graph.
+        middleware = real_compaction(*args, **kwargs)
+        engines.append(middleware._summarization)
+        return middleware
+
+    harness = LangGraphHarness(
+        "openai:workhorse",
+        backend=_backend(repo),
+        player_config=selected,
+        recursion_limit=200,
+    )
+    with (
+        patch(
+            "langchain_openai.chat_models._client_utils._build_sync_httpx_client",
+            side_effect=sync_builder,
+        ),
+        patch(
+            "langchain_openai.chat_models._client_utils._build_async_httpx_client",
+            side_effect=async_builder,
+        ),
+        patch("deepagents_code.agent._create_cli_compaction_middleware", side_effect=compaction),
+    ):
+        events = asyncio.run(_collect(harness, repo))
+    assert any(isinstance(e, ResultMessageEvent) for e in events)
+    # No summary after the reply that reported 211,639 tokens; one straight
+    # after the reply that reported 211,650.
+    assert kinds == ["builder"] * 4 + ["summary", "builder"]
+    after = requests[-1]["messages"]
+    assert "SUMMARY_SENTINEL" in str(after)
+    # The newest 24,900 tokens hold the last long read and not the one before;
+    # the last six messages would have held both.
+    kept_reads = [
+        message
+        for message in after
+        if message.get("role") == "tool" and "HISTORY_SENTINEL" in str(message.get("content"))
+    ]
+    assert len(kept_reads) == 1
+    assert len(engines) == 1
+    engine = engines[0]
+    assert engine._get_profile_limits() == 249000
+    # Messages of about 5,000 tokens each: four fit in 24,900 tokens, five do not.
+    messages = [HumanMessage(content="x" * 20_000, id=str(i)) for i in range(10)]
+    assert engine._determine_cutoff_index(messages) == 6
     assert len(clients) == 2 and all(client.is_closed for client in clients)
     assert harness._ainvoke_task is None
 
