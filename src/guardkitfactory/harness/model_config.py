@@ -512,7 +512,7 @@ def resolve_player_model_limits(model: Any, raw: str) -> BaseChatModel:
         limits = None
     if not isinstance(limits, dict):
         unreadable.append(
-            "the setting is not a JSON object, so the standard 131,072-token "
+            "the setting is empty or is not a JSON object, so the standard 131,072-token "
             "window and 8,192-token reply limit are used"
         )
         limits = {}

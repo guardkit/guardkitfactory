@@ -125,7 +125,8 @@ def test_a_null_reply_limit_replaces_a_reply_limit_the_model_was_built_with(monk
 @pytest.mark.parametrize(
     ("raw", "named", "window"),
     [
-        ("", ["not a JSON object"], 131072),
+        # A value a settings-file loader spoiled arrives empty; the warning says so.
+        ("", ["the setting is empty or is not a JSON object"], 131072),
         ("not-json", ["not a JSON object"], 131072),
         ("null", ["not a JSON object"], 131072),
         ("[]", ["not a JSON object"], 131072),
