@@ -102,3 +102,35 @@ def test_the_summary_step_dcode_builds(
     assert engine._determine_cutoff_index(messages) == cutoff
     assert (engine._truncate_args_trigger, engine._truncate_args_keep) == truncation
     assert engine._max_arg_length == 2000
+
+
+@pytest.mark.parametrize(
+    ("window", "reply_limit", "budget"),
+    [
+        # No window: the rule is off.
+        (None, None, None),
+        # Told 249,000 with no reply limit: 95% of it, 236,550 tokens, well
+        # above the 211,650-token summary point.
+        (WINDOW, None, 236_550),
+        # The test rig before 13 November: 131,072 less an 8,192 reply limit.
+        (131_072, 8192, 116_326),
+    ],
+    ids=["no-window", "told-249000-no-reply-limit", "told-131072-reply-8192"],
+)
+def test_the_input_budget_a_told_window_switches_on(tmp_path: Path, window, reply_limit, budget):
+    """A second rule switches on with a told window: past 95% of the window,
+    less any reply limit, the library summarises at once and ends the call with
+    an error if the conversation still does not fit."""
+    if sys.version_info < (3, 12) or importlib.util.find_spec("deepagents_code") is None:
+        pytest.skip("dcode requires Python 3.12+ and the required dependency")
+    from types import SimpleNamespace
+
+    from deepagents.backends.filesystem import FilesystemBackend
+    from deepagents_code.offload_middleware import _create_cli_compaction_middleware
+
+    model = _model(window)
+    model.max_tokens = reply_limit
+    engine = _create_cli_compaction_middleware(
+        model, FilesystemBackend(root_dir=tmp_path, virtual_mode=True)
+    )._summarization
+    assert engine._input_budget(SimpleNamespace(model=model, model_settings={})) == budget
