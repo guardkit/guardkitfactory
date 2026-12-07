@@ -285,6 +285,63 @@ def test_a_failed_call_has_a_reply_naming_the_error() -> None:
     }
 
 
+def test_a_timed_out_call_has_a_reply_naming_the_error_and_one_ping() -> None:
+    """A model client that gives up waiting raises TimeoutError (the same
+    class as asyncio.TimeoutError on Python 3.11 and later). That call did
+    end, so it gets its reply naming the error, like any other failure. Only
+    a cancelled call is left without a reply."""
+    events: list[NativeToolEvent] = []
+    pings: list[int] = []
+    handler = _ModelActivityCallbackHandler(lambda: pings.append(1), events.append)
+    run_id = uuid4()
+
+    handler.on_chat_model_start({}, [[HumanMessage(content="x")]], run_id=run_id)
+    pings_before_timeout = len(pings)
+    handler.on_llm_error(TimeoutError("the model did not answer in time"), run_id=run_id)
+
+    assert len(pings) == pings_before_timeout + 1
+    assert [event.phase for event in events] == ["call", "reply"]
+    assert events[1].run_id == str(run_id)
+    assert events[1].payload == {
+        "stop_reason": "error",
+        "error": {"type": "TimeoutError", "message": "the model did not answer in time"},
+    }
+    assert handler.sink_failures == 0
+
+
+def test_a_cancelled_call_has_no_reply_and_makes_no_activity_ping() -> None:
+    """A call cancelled because the run was stopped keeps its call row and
+    gets no reply, so it still reads as running when the run stopped. Newer
+    langchain-core versions report that cancellation through on_llm_error;
+    this calls the handler directly, so it holds on every version. A real
+    failure still gets its reply."""
+    events: list[NativeToolEvent] = []
+    pings: list[int] = []
+    handler = _ModelActivityCallbackHandler(lambda: pings.append(1), events.append)
+    cancelled = uuid4()
+    failed = uuid4()
+
+    handler.on_chat_model_start({}, [[HumanMessage(content="x")]], run_id=cancelled)
+    pings_after_call = len(pings)
+    handler.on_llm_error(asyncio.CancelledError(), run_id=cancelled)
+
+    assert [event.phase for event in events] == ["call"]
+    assert len(pings) == pings_after_call
+
+    handler.on_chat_model_start({}, [[HumanMessage(content="y")]], run_id=failed)
+    pings_before_failure = len(pings)
+    handler.on_llm_error(ValueError("context window exceeded"), run_id=failed)
+
+    assert len(pings) == pings_before_failure + 1
+    assert [event.phase for event in events] == ["call", "call", "reply"]
+    assert events[2].run_id == str(failed)
+    assert events[2].payload == {
+        "stop_reason": "error",
+        "error": {"type": "ValueError", "message": "context window exceeded"},
+    }
+    assert handler.sink_failures == 0
+
+
 def test_an_unreadable_reply_is_still_recorded() -> None:
     class Unreadable:
         @property
