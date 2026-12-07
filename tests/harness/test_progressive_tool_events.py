@@ -285,6 +285,39 @@ def test_a_failed_call_has_a_reply_naming_the_error() -> None:
     }
 
 
+def test_a_cancelled_call_has_no_reply_and_makes_no_activity_ping() -> None:
+    """A call cancelled because the run was stopped keeps its call row and
+    gets no reply, so it still reads as running when the run stopped. Newer
+    langchain-core versions report that cancellation through on_llm_error;
+    this calls the handler directly, so it holds on every version. A real
+    failure still gets its reply."""
+    events: list[NativeToolEvent] = []
+    pings: list[int] = []
+    handler = _ModelActivityCallbackHandler(lambda: pings.append(1), events.append)
+    cancelled = uuid4()
+    failed = uuid4()
+
+    handler.on_chat_model_start({}, [[HumanMessage(content="x")]], run_id=cancelled)
+    pings_after_call = len(pings)
+    handler.on_llm_error(asyncio.CancelledError(), run_id=cancelled)
+
+    assert [event.phase for event in events] == ["call"]
+    assert len(pings) == pings_after_call
+
+    handler.on_chat_model_start({}, [[HumanMessage(content="y")]], run_id=failed)
+    pings_before_failure = len(pings)
+    handler.on_llm_error(ValueError("context window exceeded"), run_id=failed)
+
+    assert len(pings) == pings_before_failure + 1
+    assert [event.phase for event in events] == ["call", "call", "reply"]
+    assert events[2].run_id == str(failed)
+    assert events[2].payload == {
+        "stop_reason": "error",
+        "error": {"type": "ValueError", "message": "context window exceeded"},
+    }
+    assert handler.sink_failures == 0
+
+
 def test_an_unreadable_reply_is_still_recorded() -> None:
     class Unreadable:
         @property

@@ -600,8 +600,9 @@ class NativeToolEvent:
     names and ids of the tools it asked for, why it stopped and its token
     counts. The conversation re-sent with each call is never carried, and a
     tool call's arguments are carried only by that tool's ``start``. A
-    ``call`` with no ``reply`` is a call still running when the run stopped.
-    ``time`` is when the callback ran, in UTC.
+    ``call`` with no ``reply`` is a call still running when the run stopped;
+    such a call gets no ``reply`` even when the library reports its
+    cancellation as an error. ``time`` is when the callback ran, in UTC.
     """
 
     phase: Literal["start", "end", "error", "call", "reply"]
@@ -700,8 +701,17 @@ class _ModelActivityCallbackHandler(BaseCallbackHandler):
         self._emit_model_event("reply", payload, kwargs)
 
     def on_llm_error(self, error: BaseException, **kwargs: Any) -> None:
-        # A call that failed has an answer too, so it is not mistaken for a
-        # call still running when the run stopped.
+        # A cancelled call is one the model was still answering when the run
+        # was stopped (its time limit, the no-activity watchdog or cancel()).
+        # It has no answer, so it gets no reply: the record's rule is that a
+        # call with no reply was still running when the run stopped.
+        # langchain-core 1.9.2 and later report such a call here as an
+        # asyncio.CancelledError (its streaming paths already did), so it is
+        # left out before the activity ping and before any row is written.
+        if isinstance(error, asyncio.CancelledError):
+            return
+        # Any other error is a call that failed. It has an answer too, so it
+        # is not mistaken for a call still running when the run stopped.
         self._ping()
         if self._on_native_tool_event is None:
             return
