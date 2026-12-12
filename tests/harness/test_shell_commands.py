@@ -908,8 +908,44 @@ class TestUpstreamOutputIsKept:
         ).execute(command)
 
         assert ours == theirs
-        assert ours.exit_code == 1
-        assert ours.output.startswith("Error executing command (UnicodeDecodeError): ")
+        # Since Deep Agents 0.7.40 upstream opens the pipes with
+        # ``errors="replace"``: the bytes that are not text show as U+FFFD and
+        # the command's own exit code is kept. Up to 0.7.14 the whole answer
+        # was "Error executing command (UnicodeDecodeError): ..." with exit 1.
+        assert "\ufffd" in ours.output
+        assert not ours.output.startswith("Error executing command")
+        assert ours.exit_code == (2 if "exit 2" in command else 0)
+
+    def test_multibyte_output_is_cut_at_the_same_byte_limit(self, tmp_path: Path) -> None:
+        # Upstream counts its output limit in UTF-8 bytes (Deep Agents 0.7.30).
+        command = "printf 'h\\303\\251llo w\\303\\266rld %.0s' $(seq 40)"
+        ours = CommandSessionShellBackend(
+            root_dir=tmp_path, virtual_mode=False, env=dict(_ENV),
+            max_output_bytes=101,
+        ).execute(command)
+        theirs = LocalShellBackend(
+            root_dir=tmp_path, virtual_mode=False, env=dict(_ENV),
+            max_output_bytes=101,
+        ).execute(command)
+
+        assert ours == theirs
+        assert ours.truncated
+        assert "\u00e9" in ours.output
+
+    def test_a_timed_out_command_keeps_what_it_printed_as_upstream(
+        self, tmp_path: Path
+    ) -> None:
+        command = "echo started; echo warming >&2; exec sleep 30"
+        ours = _shell(tmp_path, timeout=1).execute(command)
+        theirs = LocalShellBackend(
+            root_dir=tmp_path, virtual_mode=False, env=dict(_ENV), timeout=1
+        ).execute(command)
+
+        assert theirs.exit_code == ours.exit_code == 124
+        # Upstream keeps the output printed before the limit (Deep Agents
+        # 0.7.40); the factory's sentence about what it stopped follows it.
+        assert "Output before the timeout:\nstarted\n" in theirs.output
+        assert ours.output.startswith(theirs.output + "\n\nIt was stopped")
 
     def test_truncation_is_the_same(self, tmp_path: Path) -> None:
         command = "head -c 5000 /dev/zero | tr '\\0' x"

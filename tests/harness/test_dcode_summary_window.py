@@ -2,16 +2,22 @@
 
 Live build FEAT-D31F logged, on every model request after its first summary,
 ``Discarding malformed `_summarization_event` (cutoff_index=316, messages=9)``.
-These tests drive the real dcode graph (deepagents-code 0.1.69 on deepagents
-0.7.14, exactly the pair upstream pins) through fake provider HTTP, force one
+These tests drive the real dcode graph (written on deepagents-code 0.1.69 on
+deepagents 0.7.14; since 12 December 2026 deepagents-code 0.2.23 on deepagents
+0.7.49, exactly the pair upstream pins) through fake provider HTTP, force one
 summary with the ``compact_conversation`` tool, and record every request body.
 
-They pin two facts:
+They pin three facts:
 
 * where dcode's summariser sits relative to its goal-state middleware in the
   stack the SDK actually assembles, and
 * what the model receives after the summary: the summary plus the recent tail,
-  never the early history again.
+  never the early history again, and
+* that no summary event is reported as malformed any more. On 0.1.69 every
+  request after the summary logged the false "Discarding malformed
+  `_summarization_event`" warning (FEAT-D31F); deepagents-code 0.2.6 anchors
+  the cutoff to a message id (#7570), and the strict expected failure that was
+  here to notice an upstream fix noticed it.
 """
 
 from __future__ import annotations
@@ -190,25 +196,13 @@ def test_model_sees_summary_and_tail_not_the_early_history(
     assert cutoff is not None and all(event == cutoff for _, event in post)
     assert [window + 1 for window, _ in post] == sizes
     assert all(window < cutoff for window, _ in post)
-    # It therefore judges a valid cutoff out of range and logs a discard on
-    # every post-summary request, as FEAT-D31F did (cutoff_index=316,
-    # messages=9, 11, ...). The warning's "re-sends the full history" does not
-    # happen in this ordering: the summariser has already trimmed (above).
-    assert len(discards) == len(after)
-    assert all(
-        f"cutoff_index={cutoff}, messages={window})" in message
-        for message, (window, _) in zip(discards, post, strict=True)
-    )
+    # On deepagents-code 0.1.69 it therefore judged a valid cutoff out of range
+    # and logged a discard on every post-summary request, as FEAT-D31F did
+    # (cutoff_index=316, messages=9, 11, ...). Since 0.2.6 the cutoff is
+    # resolved by message id, so nothing is discarded (next test).
+    assert discards == []
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "upstream deepagents-code 0.1.69: GoalToolsMiddleware is wrapped by the "
-        "summariser, so it sees the trimmed window and discards a valid summary "
-        "event on every request (see test above)"
-    ),
-)
 def test_no_summary_event_is_discarded(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -216,19 +210,15 @@ def test_no_summary_event_is_discarded(
     assert discards == []
 
 
-def test_player_launch_logs_one_plain_line_instead_of_the_false_alarm(
+def test_player_launch_logs_no_summary_alarm_at_all(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    exchange, _, _, seen = _run(tmp_path, monkeypatch, caplog, reworded=True)
+    # On 0.1.69 the launch's filter turned one alarming line per request into
+    # one plain INFO line a minute. On 0.2.23 there is nothing to reword: the
+    # real stack, with the launch's own filter installed, logs no line from the
+    # goal-state notice after a summary. (The filter itself is still pinned on
+    # records of the old shape in test_dcode_summary_warning.py.)
+    exchange, _, _, _ = _run(tmp_path, monkeypatch, caplog, reworded=True)
     assert exchange.summaries == 1
     lines = [r for r in caplog.records if r.name == "deepagents_code.goal_state_notice"]
-    # Every post-summary request still trips the upstream check (above), but
-    # the log carries one plain INFO line, not one alarming line per request.
-    assert len(lines) == 1
-    (line,) = lines
-    message = line.getMessage()
-    assert line.levelno == logging.INFO
-    assert "re-sends the full history" not in message
-    window, cutoff = seen[exchange.compact_index + 1]
-    assert f"(cutoff_index={cutoff}, messages={window})" in message
-    assert "nothing was re-sent" in message
+    assert lines == []

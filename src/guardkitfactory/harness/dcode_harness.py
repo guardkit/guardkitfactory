@@ -102,7 +102,7 @@ def project_skill_sources(
 def _only_project_skills(config: PlayerConfig) -> Iterator[list[tuple[Any, ...]]]:
     """Give dcode only the project's skill folders while the graph is built.
 
-    The pinned deepagents-code (0.1.69) has no setting for leaving out its
+    The pinned deepagents-code (0.1.69, and still 0.2.23) has no setting for leaving out its
     built-in skills: ``create_cli_agent`` asks its public
     ``deepagents_code.agent.get_skill_sources`` for the folders and passes
     them to the skills middleware. For the length of that one call (under a
@@ -136,6 +136,58 @@ def _only_project_skills(config: PlayerConfig) -> Iterator[list[tuple[Any, ...]]
             yield used
         finally:
             dcode_agent.get_skill_sources = original
+
+
+_REPLY_GUARD_LOCK = threading.Lock()
+
+
+@contextmanager
+def _empty_replies_end_the_turn() -> Iterator[None]:
+    """Keep the builder's turn ending as usual when its last reply is empty.
+
+    deepagents-code 0.2.x adds ``EmptyTruncatedReplyMiddleware`` to the top of
+    the main agent's stack: a reply with no text and no tool call that the
+    provider cut off (``finish_reason`` "length", a content filter, a refusal)
+    is raised as ``ModelOutputTruncatedError`` instead of ending the run. Its
+    reason is interactive ("the app looks hung"). The factory's builder is
+    unattended and its edits are what matter: the turn ends as usual whatever
+    the final answer says, and GuardKit's task check then judges the work
+    (``LangGraphHarness.invoke``; pinned by
+    ``test_an_empty_or_cut_off_final_answer_ends_the_turn_as_usual``). Raised,
+    the same reply would end the attempt as a harness error.
+
+    For the length of the one ``create_cli_agent`` call (under a lock,
+    restored afterwards) the class dcode instantiates is replaced by one that
+    keeps its name and its handling of the helper's answers (an empty answer
+    from the ``task`` helper still comes back to the builder as an error
+    message), and leaves the main reply alone, as deepagents-code 0.1.69 did.
+    Taken after ``_only_project_skills``'s lock, always in that order.
+    """
+    import deepagents_code.agent as dcode_agent
+
+    try:
+        original = dcode_agent.EmptyTruncatedReplyMiddleware
+    except AttributeError:
+        # Not in this deepagents-code: nothing raises on an empty reply.
+        yield
+        return
+
+    class _TurnEndsAsUsual(original):  # type: ignore[misc, valid-type]
+        @property
+        def name(self) -> str:
+            # The same name, so a forked helper still swaps in its own guard.
+            return str(original.__name__)
+
+        @staticmethod
+        def _check(response: Any, request: Any) -> None:
+            return None
+
+    with _REPLY_GUARD_LOCK:
+        dcode_agent.EmptyTruncatedReplyMiddleware = _TurnEndsAsUsual  # type: ignore[misc]
+        try:
+            yield
+        finally:
+            dcode_agent.EmptyTruncatedReplyMiddleware = original  # type: ignore[misc]
 
 
 def _refuse_launch(message: str, profile: Path | None) -> NoReturn:
@@ -262,13 +314,18 @@ def _from_model_request() -> bool:
 class _SummaryFalseAlarm(logging.Filter):
     """Reword dcode's false "summary dropped" warning, at most once a minute.
 
-    In the pinned deepagents-code (0.1.69 on deepagents 0.7.14) the goal-state
+    In deepagents-code 0.1.69 on deepagents 0.7.14 the goal-state
     middleware sits inside the summariser, so after every summary it compares
     the full-history cutoff with the already-shortened request, calls a valid
     cutoff out of range and warns that the full history is re-sent. It is not:
     the model receives the summary plus recent messages (pinned in
     tests/harness/test_dcode_summary_window.py). On 19 October 2026 the line
     misled an investigation and repeated 842 times in one build.
+
+    deepagents-code 0.2.6 anchors the summary's cutoff to a message id
+    ("resolve summarization cutoff by message id", #7570), and on 0.2.23 the
+    real stack logs no such record after a summary (the same test file). The
+    filter is kept for any record of that shape that still appears.
 
     Only that exact record with a whole-number cutoff above the message count
     (the false-alarm shape), logged from the request path
@@ -451,7 +508,7 @@ def create_dcode_player(
     search_tools, search_unavailable = code_search_tools(
         cwd, language_servers=language_servers
     )
-    with _only_project_skills(config) as skill_sources:
+    with _only_project_skills(config) as skill_sources, _empty_replies_end_the_turn():
         graph, effective = create_cli_agent(
             model=model,
             tools=search_tools,

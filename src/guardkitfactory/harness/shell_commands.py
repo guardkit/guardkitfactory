@@ -57,6 +57,14 @@ collecting it (``os.waitid`` missing, as on macOS before Python 3.13, or
 refused by a filter), the command is waited for as upstream does, and only a
 timeout stops its process group. No wait for the shell is ever unbounded.
 
+Output, exit codes, truncation, the timeout message and output that cannot be
+decoded follow DeepAgents' own ``LocalShellBackend`` (Deep Agents 0.7.49,
+12 December 2026): bytes that are not valid text become U+FFFD and the
+command's own exit code is kept (``errors="replace"``), the output limit is
+counted in UTF-8 bytes, and a command that times out keeps the output it
+printed before the limit. ``tests/harness/test_shell_commands.py`` compares the
+two backends on each of these.
+
 Nothing here names a language, tool or test runner.
 """
 
@@ -533,7 +541,8 @@ def stop_command_processes(
 class _Output:
     """The command's output, read here so the shell is never collected by the
     reading (``communicate()`` collects it). Bytes are read from the pipes as
-    ``communicate()`` reads them and decoded the same way at the end."""
+    ``communicate()`` reads them and decoded the same way at the end, also
+    after a timeout (the output printed before the limit is kept)."""
 
     def __init__(self, process: subprocess.Popen[Any]) -> None:
         self.process = process
@@ -615,7 +624,8 @@ class _Output:
 
     def text(self) -> tuple[str, str]:
         """stdout and stderr decoded as ``communicate()`` decodes them, stdout
-        first; a ``UnicodeDecodeError`` propagates as it does upstream."""
+        first. The pipes are opened with ``errors="replace"``, as upstream's
+        are, so bytes that are not valid text become U+FFFD."""
 
         def decoded(stream: Any) -> str:
             data = b"".join(self.chunks.get(stream, []))
@@ -702,6 +712,9 @@ class CommandSessionShellBackend(LocalShellBackend):
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
+                # As upstream (Deep Agents 0.7.40): output that is not valid
+                # text is shown with U+FFFD, and the exit code is the command's.
+                errors="replace",
                 env=env,
                 cwd=str(self.cwd),
                 start_new_session=True,
@@ -738,24 +751,14 @@ class CommandSessionShellBackend(LocalShellBackend):
             return _error(failure), failure  # upstream's contract: never raise
 
         note = self._report_stopped(command, result, timed_out)
-        if timed_out:
-            if timeout is not None:
-                msg = (
-                    f"Error: Command timed out after {effective_timeout} seconds "
-                    "(custom timeout). The command may be stuck or require more time."
-                )
-            else:
-                msg = (
-                    f"Error: Command timed out after {effective_timeout} seconds. "
-                    "For long-running commands, re-run using the timeout parameter."
-                )
-            return ExecuteResponse(output=msg + note, exit_code=124, truncated=False), None
         try:
             stdout, stderr = cast(_Output, output).text()
-        except Exception as e:  # noqa: BLE001 - upstream returns this, e.g. bad UTF-8
+        except Exception as e:  # noqa: BLE001 - upstream's contract: never raise
             response = _error(e)
             response.output += note
             return response, None
+        if timed_out:
+            return self._timed_out(stdout, stderr, timeout, effective_timeout, note), None
 
         return self._response(stdout, stderr, process.returncode, note), None
 
@@ -782,23 +785,16 @@ class CommandSessionShellBackend(LocalShellBackend):
                     break
                 if sig == signal.SIGTERM:
                     time.sleep(_GRACE_SECONDS)
+            partial: tuple[Any, Any] = ("", "")
             try:
-                process.communicate(timeout=_DRAIN_SECONDS)
+                partial = process.communicate(timeout=_DRAIN_SECONDS)
             except (subprocess.TimeoutExpired, ValueError):
                 process.kill()
             _collect(process)
             note = self._report_stopped(command, Stopped(stopped=None), True)
-            if timeout is not None:
-                msg = (
-                    f"Error: Command timed out after {effective_timeout} seconds "
-                    "(custom timeout). The command may be stuck or require more time."
-                )
-            else:
-                msg = (
-                    f"Error: Command timed out after {effective_timeout} seconds. "
-                    "For long-running commands, re-run using the timeout parameter."
-                )
-            return ExecuteResponse(output=msg + note, exit_code=124, truncated=False)
+            return self._timed_out(
+                partial[0] or "", partial[1] or "", timeout, effective_timeout, note
+            )
         except Exception as e:  # noqa: BLE001 - upstream's contract, e.g. bad UTF-8
             if process.returncode is None:
                 process.kill()
@@ -806,10 +802,9 @@ class CommandSessionShellBackend(LocalShellBackend):
             return _error(e)
         return self._response(stdout, stderr, process.returncode, "")
 
-    def _response(
-        self, stdout: str, stderr: str, returncode: int, note: str
-    ) -> ExecuteResponse:
-        """Upstream's output format, with ``note`` added."""
+    def _combined(self, stdout: str, stderr: str) -> tuple[str, bool]:
+        """Upstream's merge of the two streams and its size limit, counted in
+        UTF-8 bytes as upstream counts it (Deep Agents 0.7.30)."""
         output_parts = []
         if stdout:
             output_parts.append(stdout)
@@ -817,14 +812,46 @@ class CommandSessionShellBackend(LocalShellBackend):
             stderr_lines = stderr.strip().split("\n")
             output_parts.extend(f"[stderr] {line}" for line in stderr_lines)
         text = "\n".join(output_parts) if output_parts else "<no output>"
-        truncated = False
-        if len(text) > self._max_output_bytes:
-            text = text[: self._max_output_bytes]
-            text += f"\n\n... Output truncated at {self._max_output_bytes} bytes."
-            truncated = True
+        data = text.encode("utf-8")
+        if len(data) > self._max_output_bytes:
+            text = data[: self._max_output_bytes].decode("utf-8", errors="ignore")
+            return f"{text}\n\n... Output truncated at {self._max_output_bytes} bytes.", True
+        return text, False
+
+    def _response(
+        self, stdout: str, stderr: str, returncode: int, note: str
+    ) -> ExecuteResponse:
+        """Upstream's output format, with ``note`` added."""
+        text, truncated = self._combined(stdout, stderr)
         if returncode != 0:
             text = f"{text.rstrip()}\n\nExit code: {returncode}"
         return ExecuteResponse(output=text + note, exit_code=returncode, truncated=truncated)
+
+    def _timed_out(
+        self,
+        stdout: str,
+        stderr: str,
+        timeout: int | None,
+        effective_timeout: int,
+        note: str,
+    ) -> ExecuteResponse:
+        """Upstream's timeout answer: the message, then what the command printed
+        before the limit (Deep Agents 0.7.40), then ``note``."""
+        if timeout is not None:
+            msg = (
+                f"Error: Command timed out after {effective_timeout} seconds "
+                "(custom timeout). The command may be stuck or require more time."
+            )
+        else:
+            msg = (
+                f"Error: Command timed out after {effective_timeout} seconds. "
+                "For long-running commands, re-run using the timeout parameter."
+            )
+        truncated = False
+        if stdout or stderr:
+            partial, truncated = self._combined(stdout, stderr)
+            msg = f"{msg}\n\nOutput before the timeout:\n{partial}"
+        return ExecuteResponse(output=msg + note, exit_code=124, truncated=truncated)
 
     @staticmethod
     def _report_stopped(command: str, result: Stopped, timed_out: bool) -> str:

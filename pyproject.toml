@@ -11,25 +11,28 @@ license = { text = "MIT" }
 authors = [
     { name = "Richard Woollcott", email = "rich@appmilla.com" },
 ]
-# deepagents-code 0.1.69 supports Python 3.12 through 3.x. Keep the runtime
+# deepagents-code 0.2.0 and later support Python 3.14 only (its 0.2.0 release,
+# "require Python 3.14"); the factory image is python:3.14. Keep the runtime
 # contract explicit because dcode is the required local Player.
-requires-python = ">=3.12,<4"
+requires-python = ">=3.14,<3.15"
 
 # Deep Agents is pinned exactly because its built-in prompt, middleware and
-# backend tool surface are application behavior. Version 0.7.14 requires
-# langchain>=1.4, langchain-core>=1.6.3 and langsmith>=0.12.4; the remaining
+# backend tool surface are application behavior. Version 0.7.49 requires
+# langchain>=1.5.3, langchain-core>=1.9.2, langgraph>=1.3.2 and
+# langsmith>=0.16.11, and deepagents-code 0.2.23 raises langchain to >=1.6.0,
+# langchain-core to >=1.9.4 and langchain-openai to >=1.8.8; the remaining
 # upper bounds keep the compatible major families explicit. The permission
 # limitation for execute-capable backends remains documented in
 # src/guardkitfactory/harness/permissions.py.
 dependencies = [
-    "deepagents==0.7.14",
+    "deepagents==0.7.49",
     # Required local Player runtime. Keep this exact alongside the SDK pin:
     # dcode is the single normal Player path and there is no native fallback.
-    "deepagents-code==0.1.69",
-    "langgraph>=1.2,<2",
-    "langchain>=1.4,<2",
-    "langchain-core>=1.6.3,<2",
-    "langsmith>=0.12.4,<1",
+    "deepagents-code==0.2.23",
+    "langgraph>=1.3.2,<2",
+    "langchain>=1.6,<2",
+    "langchain-core>=1.9.4,<2",
+    "langsmith>=0.16.12,<1",
     # The LangGraph harness builds a chat-completions ``ChatOpenAI`` for the
     # llama-swap / OpenAI-compatible substrate (langgraph_harness.py
     # ``_build_synthesis_model`` + the selector's resolved ``openai:<alias>``
@@ -37,7 +40,7 @@ dependencies = [
     # run (e.g. the GB10 llama-swap Coach/Player) — previously undeclared, so a
     # clean ``uv sync`` pruned it and the synthesis call failed at runtime.
     # (TASK-OPS-COACHMOE01, 2026-06-11.)
-    "langchain-openai>=1.6,<2",
+    "langchain-openai>=1.8.8,<2",
     # code_search's ``references`` operation reads the project's declared
     # language servers from ``.guardkit/config.yaml`` (28 October 2026). It
     # was already installed through langchain-core; now it is declared.
@@ -97,6 +100,7 @@ ignore = []
 "tests/harness/test_shell_has_no_factory_credentials.py" = ["E501"]
 
 [tool.mypy]
-python_version = "3.12"
+# The installed deepagents-code 0.2.x uses Python 3.14 syntax.
+python_version = "3.14"
 strict = false
 ignore_missing_imports = true
