@@ -483,6 +483,7 @@ def create_dcode_player(
     from deepagents_code.project_utils import ProjectContext
 
     from guardkitfactory.harness.code_search_tools import code_search_tools
+    from guardkitfactory.harness.read_window import register_read_window_profile
 
     if PATHS.profile.root != profile:
         _refuse_launch(
@@ -508,6 +509,9 @@ def create_dcode_player(
     search_tools, search_unavailable = code_search_tools(
         cwd, language_servers=language_servers
     )
+    # read_file's default window stays at the released 100 lines (12 December
+    # 2026, ``read_window``): a harness profile the coding program's agent picks up.
+    register_read_window_profile()
     with _only_project_skills(config) as skill_sources, _empty_replies_end_the_turn():
         graph, effective = create_cli_agent(
             model=model,

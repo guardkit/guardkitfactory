@@ -85,6 +85,7 @@ from guardkitfactory.harness.player_config import (
     PlayerConfigError,
     revalidate_player_config,
 )
+from guardkitfactory.harness.read_window import register_read_window_profile
 from guardkitfactory.harness.refused_attachments import RefusedAttachmentMiddleware
 from guardkitfactory.harness.review_clock import ReviewClockMiddleware
 from guardkitfactory.harness.tool_loop import ToolLoopGuardMiddleware
@@ -1003,6 +1004,9 @@ class LangGraphHarness(HarnessAdapter):
         other call is refused. ``None`` builds the graph as before.
         """
 
+        # read_file's default window stays at the released 100 lines for every
+        # role (12 December 2026, ``read_window``).
+        register_read_window_profile()
         config = self.player_config
         if role != "player":
             # Only the Coach's tool-using pass gets the read-only code search
