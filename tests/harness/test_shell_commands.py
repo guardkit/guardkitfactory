@@ -908,8 +908,8 @@ class TestUpstreamOutputIsKept:
         ).execute(command)
 
         assert ours == theirs
-        # Since Deep Agents 0.7.40 upstream opens the pipes with
-        # ``errors="replace"``: the bytes that are not text show as U+FFFD and
+        # Upstream now opens the pipes with ``errors="replace"`` (0.7.49 has it;
+        # the first release with it was not traced): the bytes that are not text show as U+FFFD and
         # the command's own exit code is kept. Up to 0.7.14 the whole answer
         # was "Error executing command (UnicodeDecodeError): ..." with exit 1.
         assert "\ufffd" in ours.output
