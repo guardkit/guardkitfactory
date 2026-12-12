@@ -154,6 +154,50 @@ def test_a_tool_list_built_by_hand_gets_the_same_window(tmp_path: Path) -> None:
     assert others == [t for t in tools if t.name != "read_file"]
 
 
+@pytest.mark.parametrize("run", ["sync", "async"])
+def test_a_hand_built_tool_list_reads_100_lines_in_a_plain_agent(run: str, tmp_path: Path) -> None:
+    """The planner's way: its own file tools in LangChain's ``create_agent``. The
+    tool itself must read 100 lines (no middleware fills the limit there), and the
+    library must still give it its ``runtime``."""
+    from deepagents.backends.filesystem import FilesystemBackend
+    from deepagents.middleware.filesystem import FilesystemMiddleware
+    from langchain.agents import create_agent
+
+    _big(tmp_path)
+    exchange = ReadExchange([], tmp_path / "big.txt")
+    exchange.calls = [
+        ("read_file", {"file_path": "/big.txt"}),
+        ("read_file", {"file_path": "/big.txt", "limit": _OWN_LIMIT}),
+    ]
+    backend = FilesystemBackend(root_dir=tmp_path, virtual_mode=True)
+    tools = with_read_window(FilesystemMiddleware(backend=backend).tools)
+    question = {"messages": [{"role": "user", "content": "read big.txt"}]}
+    transport = httpx.MockTransport(exchange)
+    if run == "sync":
+        with httpx.Client(transport=transport) as client:
+            agent = create_agent(model=_fake_model(http_client=client), tools=tools)
+            agent.invoke(question)
+    else:
+
+        async def ask() -> None:
+            async with httpx.AsyncClient(transport=transport) as client:
+                agent = create_agent(model=_fake_model(http_async_client=client), tools=tools)
+                await agent.ainvoke(question)
+
+        asyncio.run(ask())
+    _assert_released_window(exchange)
+
+
+def _fake_model(**clients: Any) -> ChatOpenAI:
+    return ChatOpenAI(
+        model="a-local-model",
+        base_url="http://fake.test/v1",
+        api_key="synthetic-test",
+        use_responses_api=False,
+        **clients,
+    )
+
+
 @pytest.mark.parametrize("lines", [READ_WINDOW_LINES, 400])
 def test_the_window_is_one_number(lines: int, tmp_path: Path) -> None:
     from deepagents.backends.filesystem import FilesystemBackend

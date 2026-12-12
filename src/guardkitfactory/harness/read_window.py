@@ -24,7 +24,7 @@ pieces, the same way the library's own Nemotron harness profile sets its window
 
 from __future__ import annotations
 
-import functools
+import inspect
 import threading
 from collections.abc import Awaitable, Callable, Sequence
 from typing import Any
@@ -85,10 +85,58 @@ def read_file_with_window(
     }
     if run_default:
         if getattr(tool, "func", None) is not None:
-            update["func"] = functools.partial(tool.func, limit=lines)
+            update["func"] = _with_default_limit(tool.func, lines)
         if getattr(tool, "coroutine", None) is not None:
-            update["coroutine"] = functools.partial(tool.coroutine, limit=lines)
+            update["coroutine"] = _with_default_limit(tool.coroutine, lines)
     return tool.model_copy(update=update)
+
+
+def _with_default_limit(fn: Callable[..., Any], lines: int) -> Callable[..., Any]:
+    """``fn`` with ``limit`` defaulting to ``lines``, its signature otherwise unchanged.
+
+    The signature is read with its annotations evaluated, so LangChain still sees
+    the library's injected arguments (``runtime: ToolRuntime``) and fills them; a
+    plain ``functools.partial`` hides them and the call fails for want of ``runtime``.
+    """
+    signature = inspect.signature(fn, eval_str=True)
+    signature = signature.replace(
+        parameters=[
+            p.replace(default=lines) if p.name == "limit" else p
+            for p in signature.parameters.values()
+        ]
+    )
+
+    def bound(args: tuple[Any, ...], kwargs: dict[str, Any]) -> inspect.BoundArguments:
+        call = signature.bind(*args, **kwargs)
+        call.apply_defaults()
+        return call
+
+    wrapper: Callable[..., Any]
+    if inspect.iscoroutinefunction(fn):
+
+        async def async_wrapper(*args: Any, **kwargs: Any) -> Any:
+            call = bound(args, kwargs)
+            return await fn(*call.args, **call.kwargs)
+
+        wrapper = async_wrapper
+    else:
+
+        def sync_wrapper(*args: Any, **kwargs: Any) -> Any:
+            call = bound(args, kwargs)
+            return fn(*call.args, **call.kwargs)
+
+        wrapper = sync_wrapper
+    wrapper.__name__ = getattr(fn, "__name__", "read_file")
+    wrapper.__doc__ = fn.__doc__
+    # LangChain reads the signature, LangGraph's tool node reads the annotations
+    # (``get_type_hints``): both must name ``runtime`` with its real type.
+    wrapper.__signature__ = signature  # type: ignore[union-attr]
+    wrapper.__annotations__ = {
+        name: param.annotation
+        for name, param in signature.parameters.items()
+        if param.annotation is not inspect.Parameter.empty
+    }
+    return wrapper
 
 
 def _is_read_file(tool: Any) -> bool:
