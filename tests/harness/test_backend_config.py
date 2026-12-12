@@ -1701,6 +1701,74 @@ class TestLaunchEnvironment:
         assert after == before
 
 
+class TestShellSettings:
+    """12 December 2026: settings the factory sets for one shell.
+
+    GuardKit hands the end review's shell the whole-feature check's model
+    address and name (ai-transition docs/designs/end-review-real-model-call-
+    2026-12-12.md). They are values, not names copied from this process, and
+    the same fence as a declared ``launch:`` name applies.
+    """
+
+    def test_none_and_empty_leave_the_env_identical(self, tmp_path: Path) -> None:
+        worktree = _make_worktree(tmp_path)
+
+        plain = build_autobuild_backend(worktree)
+
+        for given in (None, {}):
+            backend = build_autobuild_backend(worktree, shell_settings=given)
+            assert backend.default._env == plain.default._env
+
+    def test_the_settings_reach_the_shell(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        worktree = _make_worktree(tmp_path)
+        # Not copied from this process: only the values given are set.
+        monkeypatch.setenv("FACTORY_MODEL_NAME", "from-the-process")
+
+        backend = build_autobuild_backend(
+            worktree,
+            shell_settings={
+                "FACTORY_MODEL_URL": "http://127.0.0.1:9/v1",
+                "FACTORY_MODEL_NAME": "product-check",
+            },
+        )
+
+        env = backend.default._env
+        assert env["FACTORY_MODEL_URL"] == "http://127.0.0.1:9/v1"
+        assert env["FACTORY_MODEL_NAME"] == "product-check"
+        shown = backend.execute('echo "$FACTORY_MODEL_URL $FACTORY_MODEL_NAME"')
+        assert shown.exit_code == 0
+        assert shown.output.strip() == "http://127.0.0.1:9/v1 product-check"
+
+    def test_the_shell_still_inherits_nothing_else(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        worktree = _make_worktree(tmp_path)
+        monkeypatch.setenv("SOMETHING_ELSE_HERE", "x")
+
+        backend = build_autobuild_backend(
+            worktree, shell_settings={"FACTORY_MODEL_URL": "http://127.0.0.1:9/v1"}
+        )
+
+        plain = build_autobuild_backend(worktree)
+        added = set(backend.default._env) - set(plain.default._env)
+        assert added == {"FACTORY_MODEL_URL"}
+
+    @pytest.mark.parametrize(
+        "name",
+        ["PATH", "HOME", "GUARDKIT_X", "OPENAI_API_KEY", "OPENAI_BASE_URL",
+         "ANTHROPIC_BASE_URL", "MODEL_API_KEY", "db_password", "1BAD", "A-B"],
+    )
+    def test_reserved_credential_shaped_and_malformed_names_fail(
+        self, tmp_path: Path, name: str
+    ) -> None:
+        worktree = _make_worktree(tmp_path)
+
+        with pytest.raises(ValueError, match="AutoBuild shell setting"):
+            build_autobuild_backend(worktree, shell_settings={name: "x"})
+
+
 # ---------------------------------------------------------------------------
 # 13 October 2026 (proof defect 5): the read-only backend option.
 # ---------------------------------------------------------------------------

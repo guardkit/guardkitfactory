@@ -1319,8 +1319,31 @@ def shell_tmpdir(worktree: Path, role: str | None = None) -> Path:
     return _short_private_tmpdir(short_shell_tmpdir_path(worktree, role))
 
 
+def _shell_settings(settings: Mapping[str, str] | None) -> dict[str, str]:
+    """The names and values a caller sets for this one shell (12 December 2026).
+
+    GuardKit hands the end review's shell the two settings the whole-feature
+    check is given (``FACTORY_MODEL_URL`` and ``FACTORY_MODEL_NAME``). A name
+    is held to the same fence as a declared ``launch:`` name: a reserved or
+    credential-shaped name, or one that cannot be a variable name, refuses
+    construction, so no key and none of the factory's own settings can reach
+    the shell this way.
+    """
+    result: dict[str, str] = {}
+    for name, value in (settings or {}).items():
+        if not isinstance(name, str) or not _LAUNCH_NAME_RE.fullmatch(name):
+            raise ValueError(f"AutoBuild shell setting {name!r} is not a variable name")
+        refusal = _launch_name_refusal(name)
+        if refusal is not None:
+            raise ValueError(f"AutoBuild shell setting {name!r} {refusal}")
+        result[name] = str(value)
+    return result
+
+
 def _finish_shell_environment(
-    env: dict[str, str], scratch_names: Sequence[str]
+    env: dict[str, str],
+    scratch_names: Sequence[str],
+    additions: Mapping[str, str] | None = None,
 ) -> dict[str, str]:
     """GuardKit's last steps for a project command's environment.
 
@@ -1334,7 +1357,9 @@ def _finish_shell_environment(
     carries one refuses construction, naming the setting and never its value)
     and applies the run-owner marker last, from this process alone, so a
     server the builder starts in a new session is still found when the build
-    is cancelled.
+    is cancelled. ``additions`` (12 December 2026) are the caller's settings
+    for this shell (:func:`_shell_settings`), applied as GuardKit's own
+    additions, before the proxy check.
 
     If GuardKit cannot be imported, construction is refused rather than
     falling back.
@@ -1348,6 +1373,10 @@ def _finish_shell_environment(
             "The AutoBuild shell needs GuardKit's project-command environment "
             f"and GuardKit cannot be imported ({exc}); the shell is not built."
         ) from exc
+    if additions:
+        return finish_project_environment(
+            env, additions=dict(additions), scratch_names=tuple(scratch_names)
+        )
     return finish_project_environment(env, scratch_names=tuple(scratch_names))
 
 
@@ -1362,6 +1391,7 @@ def build_autobuild_backend(
     launch_scratch_root: Path | str | None = None,
     read_only: bool = False,
     shell_role: str | None = None,
+    shell_settings: Mapping[str, str] | None = None,
 ) -> CompositeBackend:
     """Construct the AutoBuild backend for a given worktree (AC-001/002).
 
@@ -1468,6 +1498,12 @@ def build_autobuild_backend(
             :func:`shell_tmpdir`), so the builder's shell cannot change what
             the checker's shell runs. ``None`` keeps the shared folders, and
             so does any other value.
+        shell_settings: 12 December 2026. Names and values the factory sets
+            for this one shell (GuardKit gives the end review the whole-feature
+            check's ``FACTORY_MODEL_URL`` and ``FACTORY_MODEL_NAME``). A
+            reserved or credential-shaped name refuses construction, as a
+            declared ``launch:`` name does. ``None`` (the default) keeps the
+            environment exactly as before.
 
     Returns:
         A configured :class:`CompositeBackend` wrapping a
@@ -1477,6 +1513,7 @@ def build_autobuild_backend(
     """
     worktree = Path(worktree)
     launch_settings, launch_scratch = _launch_names(launch_environment)
+    added_settings = _shell_settings(shell_settings)
     if not worktree.is_dir():
         raise ValueError(f"AutoBuild worktree is not an existing folder: {worktree}")
     # Outside the project, so no temporary file lands in it (19 October 2026).
@@ -1510,7 +1547,7 @@ def build_autobuild_backend(
     # keep watching for changes run once and finish. Set after the declared
     # settings, so a project that declares ``CI`` keeps its own value.
     env.setdefault("CI", "true")
-    env = _finish_shell_environment(env, launch_scratch)
+    env = _finish_shell_environment(env, launch_scratch, added_settings)
 
     # 19 October 2026: DeepAgents' backend, except that a command leaves no
     # processes running behind it (``shell_commands``).
