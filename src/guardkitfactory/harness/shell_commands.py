@@ -712,7 +712,8 @@ class CommandSessionShellBackend(LocalShellBackend):
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
-                # As upstream (Deep Agents 0.7.40): output that is not valid
+                # As upstream (Deep Agents 0.7.49 has it; the first release
+                # with it was not traced): output that is not valid
                 # text is shown with U+FFFD, and the exit code is the command's.
                 errors="replace",
                 env=env,
