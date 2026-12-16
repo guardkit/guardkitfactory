@@ -467,13 +467,19 @@ def create_dcode_player(
     config: PlayerConfig,
     recursion_limit: int | None,
     language_servers: Sequence[Mapping[str, Any]] | None = None,
+    web_door: str | None = None,
 ) -> Any:
     """Construct dcode lazily after the harness's launch settings are checked.
 
     ``language_servers`` (the task's pinned declaration entries) adds
     ``code_references`` to the code tools; the bound tools are left on the
     graph as ``guardkit_code_search_tools`` so the caller can stop their
-    language servers when the invocation ends."""
+    language servers when the invocation ends.
+
+    ``web_door`` (12 December 2026: the factory's web door address, which
+    GuardKit passes from ``FACTORY_WEB_DOOR_URL``) adds ``web_search`` and
+    ``fetch_page`` (``web_tools``); they are left on the graph as
+    ``guardkit_web_tools``. ``None`` offers neither."""
     profile = _validate_launch(config)
     settings = _validate_model(model, config)
     from deepagents_code._env_vars import EXPERIMENTAL
@@ -484,6 +490,7 @@ def create_dcode_player(
 
     from guardkitfactory.harness.code_search_tools import code_search_tools
     from guardkitfactory.harness.read_window import register_read_window_profile
+    from guardkitfactory.harness.web_tools import web_door_tools
 
     if PATHS.profile.root != profile:
         _refuse_launch(
@@ -509,13 +516,19 @@ def create_dcode_player(
     search_tools, search_unavailable = code_search_tools(
         cwd, language_servers=language_servers
     )
+    # Web search and page reading through the factory's web door; none
+    # without a door address, and the reason goes into the launch evidence.
+    web_tools: list[Any] = []
+    web_unavailable = "no web door address is set"
+    if web_door is not None:
+        web_tools, web_unavailable = web_door_tools(web_door)
     # read_file's default window stays at the released 100 lines (12 December
     # 2026, ``read_window``): a harness profile the coding program's agent picks up.
     register_read_window_profile()
     with _only_project_skills(config) as skill_sources, _empty_replies_end_the_turn():
         graph, effective = create_cli_agent(
             model=model,
-            tools=search_tools,
+            tools=[*search_tools, *web_tools],
             assistant_id=_AGENT,
             sandbox=adapted,
             interactive=False,
@@ -544,6 +557,10 @@ def create_dcode_player(
             "tools": [tool.name for tool in search_tools],
             "unavailable": search_unavailable,
         },
+        "web": {
+            "tools": [tool.name for tool in web_tools],
+            "unavailable": "" if web_tools else web_unavailable,
+        },
         "artifacts": {
             f"/{name}/": str(artifacts / name)
             for name in ("conversation_history", "large_tool_results")
@@ -553,6 +570,7 @@ def create_dcode_player(
     # cancellation ownership, with no wrapper graph or additional task.
     cast(Any, graph).guardkit_dcode_evidence = evidence
     cast(Any, graph).guardkit_code_search_tools = list(search_tools)
+    cast(Any, graph).guardkit_web_tools = list(web_tools)
     cast(Any, graph).guardkit_dcode_backend = effective
     logger.info("dcode Player construction inventory: %s", evidence)
     return graph

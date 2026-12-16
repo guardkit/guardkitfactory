@@ -89,6 +89,7 @@ from guardkitfactory.harness.read_window import register_read_window_profile
 from guardkitfactory.harness.refused_attachments import RefusedAttachmentMiddleware
 from guardkitfactory.harness.review_clock import ReviewClockMiddleware
 from guardkitfactory.harness.tool_loop import ToolLoopGuardMiddleware
+from guardkitfactory.harness.web_tools import REVIEW_WEB_SENTENCE, builder_web_section
 
 logger = logging.getLogger(__name__)
 
@@ -296,6 +297,7 @@ def _player_context_prompt(
     config: PlayerConfig,
     required_skill_documents: tuple[dict[str, Any], ...] = (),
     code_tools: Sequence[str] = (),
+    web_tools: Sequence[str] = (),
 ) -> str:
     """Render the validated project context supplied to the dcode user turn."""
 
@@ -346,6 +348,11 @@ def _player_context_prompt(
     look_up = _builder_look_up(code_tools)
     if look_up is not None:
         sections.append(look_up)
+    # 12 December 2026: one instruction, only when the web door's two tools
+    # are bound (ai-transition docs/designs/web-tools-and-sandbox-reach-2026-12-12.md).
+    web = builder_web_section(web_tools)
+    if web is not None:
+        sections.append(web)
     return "\n\n".join(sections)
 
 
@@ -921,6 +928,7 @@ class LangGraphHarness(HarnessAdapter):
         player_config: PlayerConfig | None = None,
         language_servers: Sequence[Mapping[str, Any]] | None = None,
         review_clock: bool = False,
+        web_door: str | None = None,
     ) -> None:
         self.model = model
         self.backend = backend
@@ -947,6 +955,15 @@ class LangGraphHarness(HarnessAdapter):
         # command near the cut-off is limited to the time left
         # (``review_clock``). It acts only with the time cut-off below.
         self.review_clock = review_clock
+        # 12 December 2026 (ai-transition
+        # docs/designs/web-tools-and-sandbox-reach-2026-12-12.md): the factory's
+        # web door address, which GuardKit passes for the roles it gives web
+        # search and page reading. The Player and a review pass with write
+        # tools then get ``web_search`` and ``fetch_page``; a read-only pass
+        # and the synthesis call never do. ``None`` offers neither.
+        self.web_door = web_door
+        # The web tools the graph being built bound, by name.
+        self._web_tool_names: list[str] = []
         # The code tools the graph being built bound (the Player's, or the
         # Coach's); ``invoke`` takes them and stops their language servers in
         # its ``finally``.
@@ -1030,6 +1047,19 @@ class LangGraphHarness(HarnessAdapter):
                 # ``invoke`` takes them and stops their language servers in
                 # its ``finally``, as it does for the Player's.
                 self._code_tools = list(extra_tools)
+            # The web door's tools for a review pass with write tools (the end
+            # review), never for a read-only pass.
+            web_tools: list[Any] = []
+            if allowed_tools is None and self.web_door is not None:
+                from guardkitfactory.harness.web_tools import web_door_tools
+
+                web_tools, web_unavailable = web_door_tools(self.web_door)
+                if web_unavailable:
+                    logger.info("%s web tools unavailable: %s", role, web_unavailable)
+            self._web_tool_names = [tool.name for tool in web_tools]
+            system_prompt = _system_prompt_for_role(role)
+            if web_tools:
+                system_prompt = f"{system_prompt}\n{REVIEW_WEB_SENTENCE}\n"
             if allowed_tools is not None:
                 # Name only the tools the model will really see: code search is
                 # absent when its pinned programs are not installed.
@@ -1058,11 +1088,11 @@ class LangGraphHarness(HarnessAdapter):
             if deadline is None:
                 return create_deep_agent(
                     model=resolved_model,
-                    tools=extra_tools,
+                    tools=[*extra_tools, *web_tools],
                     middleware=[TodoListMiddleware()],
                     backend=self.backend,
                     permissions=self.permissions,
-                    system_prompt=_system_prompt_for_role(role),
+                    system_prompt=system_prompt,
                 )
             # 15 November 2026: the time cut-off only (``limits=False``), see
             # ``invoke``. deepagents builds its general-purpose helper (the
@@ -1082,7 +1112,7 @@ class LangGraphHarness(HarnessAdapter):
             ]
             return create_deep_agent(
                 model=resolved_model,
-                tools=extra_tools,
+                tools=[*extra_tools, *web_tools],
                 middleware=middleware,
                 subagents=[
                     {
@@ -1096,7 +1126,7 @@ class LangGraphHarness(HarnessAdapter):
                 ],
                 backend=self.backend,
                 permissions=self.permissions,
-                system_prompt=_system_prompt_for_role(role),
+                system_prompt=system_prompt,
             )
 
         if config is None:
@@ -1127,9 +1157,14 @@ class LangGraphHarness(HarnessAdapter):
             config=config,
             recursion_limit=self.recursion_limit,
             language_servers=self.language_servers,
+            **({"web_door": self.web_door} if self.web_door is not None else {}),
         )
         bound = getattr(graph, "guardkit_code_search_tools", None)
         self._code_tools = list(bound) if isinstance(bound, list) else []
+        web_bound = getattr(graph, "guardkit_web_tools", None)
+        self._web_tool_names = (
+            [tool.name for tool in web_bound] if isinstance(web_bound, list) else []
+        )
         return graph
 
     @staticmethod
@@ -1410,10 +1445,14 @@ class LangGraphHarness(HarnessAdapter):
                 f"role={role!r} model={self.model!r}: {exc}"
             ) from exc
         code_tools, self._code_tools = self._code_tools, []
+        web_tool_names, self._web_tool_names = self._web_tool_names, []
         if player_config is not None:
             # Built after the graph, so it names only the code tools bound.
             context = _player_context_prompt(
-                player_config, required_skill_documents, [tool.name for tool in code_tools]
+                player_config,
+                required_skill_documents,
+                [tool.name for tool in code_tools],
+                web_tool_names,
             )
             prompt = f"{context}\n\n## Assigned task\n\n{prompt}"
         input_data = self._build_input(prompt)

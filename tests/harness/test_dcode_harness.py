@@ -1451,3 +1451,27 @@ def test_system_prompt_lists_only_the_projects_skills(tmp_path: Path) -> None:
 
     # The substitution lasts only while the graph is built.
     assert dcode_agent.get_skill_sources.__module__ == "deepagents_code.agent"
+
+
+def test_the_web_door_gives_the_builder_two_tools_and_one_sentence(tmp_path: Path) -> None:
+    """12 December 2026 (ai-transition docs/designs/web-tools-and-sandbox-reach-2026-12-12.md):
+    with the web door's address the builder is offered web_search and fetch_page and
+    its context says when to use them; without it, neither."""
+
+    repo = tmp_path / "web-task"
+    repo.mkdir()
+    selected = build_player_config(cwd=repo, dcode_home=os.environ["DEEPAGENTS_HOME"])
+    for door, expected in (("http://192.0.2.1:31826", True), (None, False)):
+        exchange = Exchange([])
+        model, sync, async_ = _model(exchange)
+        harness = LangGraphHarness(
+            model, backend=_backend(repo), player_config=selected, web_door=door
+        )
+        try:
+            asyncio.run(_collect(harness, repo))
+            offered = set(exchange.requests[0]["offered"])
+            user_turn = json.dumps(exchange.bodies[0]["messages"])
+            assert ({"web_search", "fetch_page"} <= offered) is expected
+            assert ("Outside services and libraries" in user_turn) is expected
+        finally:
+            _close_clients(sync, async_)
