@@ -1899,3 +1899,112 @@ def test_summarisation_offload_with_read_only_backend_warns_and_carries_on(
     assert "Failed to upload media" in warnings_text
     assert "Failed to offload conversation history" in warnings_text
     assert sorted(p.relative_to(worktree) for p in worktree.rglob("*")) == before
+
+
+# ---------------------------------------------------------------------------
+# 19 December 2026: the wrappers' search options. A build log showed
+# "PathConfinedBackend.agrep does not accept ignore_case; searching
+# case-sensitively": Deep Agents reads each wrapper's class-level signature
+# and drops any keyword it does not find there.
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "options",
+    [{}, {"max_tool_result_chars": 4096}, {"read_only": True}],
+    ids=["builder", "capped-gather", "read-only"],
+)
+def test_case_insensitive_search_reaches_the_inner_backend(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, options: dict[str, object]
+) -> None:
+    import asyncio
+    import logging
+
+    worktree = tmp_path / "worktree"
+    worktree.mkdir()
+    (worktree / "notes.txt").write_text("Hello World\n")
+    backend = build_autobuild_backend(worktree, **options)  # type: ignore[arg-type]
+
+    with caplog.at_level(logging.WARNING):
+        # Through the composite backend, as the file tools call it, and
+        # straight to the wrapper the composite routes to.
+        found = [
+            backend.grep("hello world", path=str(worktree), ignore_case=True),
+            asyncio.run(backend.agrep("hello world", path=str(worktree), ignore_case=True)),
+            backend.default.grep("hello world", path=str(worktree), ignore_case=True),
+            asyncio.run(
+                backend.default.agrep("hello world", path=str(worktree), ignore_case=True)
+            ),
+        ]
+        exact = backend.grep("hello world", path=str(worktree))
+
+    for result in found:
+        assert result.error is None
+        assert result.matches and result.matches[0]["path"].endswith("notes.txt")
+        assert result.matches[0]["text"] == "Hello World"
+    # Without the option the search stays case-sensitive.
+    assert exact.error is None and not exact.matches
+    assert "does not accept ignore_case" not in caplog.text
+
+
+def _protocol_keywords_the_wrapper_lacks(wrapper: object, protocol: object) -> list[str]:
+    """Protocol parameters the wrapper's signature would refuse or hide."""
+    import inspect
+
+    kind = inspect.Parameter
+    own = inspect.signature(wrapper).parameters  # type: ignore[arg-type]
+    kinds = {parameter.kind for parameter in own.values()}
+    takes_args = kind.VAR_POSITIONAL in kinds
+    takes_kwargs = kind.VAR_KEYWORD in kinds
+    lacking = []
+    for name, parameter in inspect.signature(protocol).parameters.items():  # type: ignore[arg-type]
+        if name == "self" or parameter.kind in (kind.VAR_POSITIONAL, kind.VAR_KEYWORD):
+            continue
+        positional = parameter.kind in (kind.POSITIONAL_ONLY, kind.POSITIONAL_OR_KEYWORD)
+        if name in own:
+            if positional and own[name].kind not in (
+                kind.POSITIONAL_ONLY,
+                kind.POSITIONAL_OR_KEYWORD,
+            ):
+                lacking.append(f"{name} (not positional)")
+            continue
+        if parameter.kind is kind.KEYWORD_ONLY and takes_kwargs:
+            continue
+        if parameter.kind is kind.POSITIONAL_OR_KEYWORD and takes_args and takes_kwargs:
+            continue
+        if parameter.kind is kind.POSITIONAL_ONLY and takes_args:
+            continue
+        lacking.append(name)
+    return lacking
+
+
+def test_wrapper_signatures_accept_every_keyword_of_the_pinned_protocol() -> None:
+    """Each method a wrapper writes out must take every keyword the protocol has.
+
+    The next Deep Agents upgrade that adds a keyword fails here instead of
+    the SDK silently dropping it from the builder's tools.
+    """
+    from deepagents.backends.protocol import SandboxBackendProtocol
+
+    from guardkitfactory.harness.backend_config import (
+        ReadOnlyBackend,
+        TruncatingBackend,
+    )
+
+    compared: set[tuple[str, str]] = set()
+    lacking: dict[str, list[str]] = {}
+    for wrapper in (PathConfinedBackend, ReadOnlyBackend, TruncatingBackend):
+        for name, method in vars(wrapper).items():
+            if name.startswith("_") or not callable(method):
+                continue
+            protocol = getattr(SandboxBackendProtocol, name, None)
+            if not callable(protocol):
+                continue
+            compared.add((wrapper.__name__, name))
+            missing = _protocol_keywords_the_wrapper_lacks(method, protocol)
+            if missing:
+                lacking[f"{wrapper.__name__}.{name}"] = missing
+
+    assert lacking == {}
+    for wrapper_name in ("PathConfinedBackend", "ReadOnlyBackend", "TruncatingBackend"):
+        assert {(wrapper_name, "grep"), (wrapper_name, "agrep")} <= compared

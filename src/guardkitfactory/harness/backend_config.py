@@ -707,6 +707,11 @@ class PathConfinedBackend:
         return await self._inner.aedit(file_path, *args, **kwargs)
 
     # -- grep (explicit for SDK signature inspection) --------------------
+    # Deep Agents reads these class-level signatures and passes only the
+    # keywords it finds here: a keyword of its protocol's ``grep`` missing
+    # from this list is dropped with a warning (``ignore_case`` was, until
+    # 19 December 2026). ``test_backend_config`` compares them with the
+    # pinned protocol.
     def grep(
         self,
         pattern: str,
@@ -715,6 +720,7 @@ class PathConfinedBackend:
         *,
         max_count: int | None = None,
         context_lines: int = 0,
+        ignore_case: bool = False,
     ) -> Any:
         return self._inner.grep(
             pattern,
@@ -722,6 +728,7 @@ class PathConfinedBackend:
             glob=glob,
             max_count=max_count,
             context_lines=context_lines,
+            ignore_case=ignore_case,
         )
 
     async def agrep(
@@ -732,6 +739,7 @@ class PathConfinedBackend:
         *,
         max_count: int | None = None,
         context_lines: int = 0,
+        ignore_case: bool = False,
     ) -> Any:
         return await self._inner.agrep(
             pattern,
@@ -739,6 +747,7 @@ class PathConfinedBackend:
             glob=glob,
             max_count=max_count,
             context_lines=context_lines,
+            ignore_case=ignore_case,
         )
 
     # -- delete -----------------------------------------------------------
@@ -853,8 +862,8 @@ class ReadOnlyBackend:
     async def aupload_files(self, files: list[tuple[str, bytes]]) -> list[Any]:
         return self.upload_files(files)
 
-    # Explicit for the SDK's class-level ``max_count`` signature inspection,
-    # as on PathConfinedBackend.
+    # Explicit for the SDK's class-level signature inspection (``max_count``,
+    # ``ignore_case``), as on PathConfinedBackend.
     def grep(
         self,
         pattern: str,
@@ -863,6 +872,7 @@ class ReadOnlyBackend:
         *,
         max_count: int | None = None,
         context_lines: int = 0,
+        ignore_case: bool = False,
     ) -> Any:
         return self._inner.grep(
             pattern,
@@ -870,6 +880,7 @@ class ReadOnlyBackend:
             glob=glob,
             max_count=max_count,
             context_lines=context_lines,
+            ignore_case=ignore_case,
         )
 
     async def agrep(
@@ -880,6 +891,7 @@ class ReadOnlyBackend:
         *,
         max_count: int | None = None,
         context_lines: int = 0,
+        ignore_case: bool = False,
     ) -> Any:
         return await self._inner.agrep(
             pattern,
@@ -887,6 +899,7 @@ class ReadOnlyBackend:
             glob=glob,
             max_count=max_count,
             context_lines=context_lines,
+            ignore_case=ignore_case,
         )
 
 
