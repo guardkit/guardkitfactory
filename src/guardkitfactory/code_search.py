@@ -96,7 +96,7 @@ PINNED_TOOLS: dict[str, PinnedTool] = {
     "probe": PinnedTool(
         "probe",
         "probe",
-        "0.6.0-rc341",
+        "0.6.0-rc356",
     ),
 }
 

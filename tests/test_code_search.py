@@ -87,7 +87,7 @@ def test_ranked_search_finds_implementation_and_includes_tests(repo: Path) -> No
     assert answer["coverage"]["tests_included"] is True
     block = next(r for r in answer["results"] if r["path"] == "src/users.py")
     assert block["first_line"] >= 1 and block["last_line"] >= block["first_line"]
-    assert answer["tool"] == {"name": "probe", "version": "0.6.0-rc341"}
+    assert answer["tool"] == {"name": "probe", "version": "0.6.0-rc356"}
     assert answer["source"]["kind"] == "worktree"
     assert answer["source"]["head"] == _git(repo, "rev-parse", "HEAD")
 
@@ -293,31 +293,58 @@ def test_an_unreadable_folder_with_no_match_is_partial(repo: Path) -> None:
     assert any("Permission denied" in line for line in answer["diagnostics"]), answer
 
 
-#: A Markdown list item with a multi-byte character at byte 49: Probe
-#: 0.6.0-rc341 aborts on it (found on the first real-repository run).
-_PROBE_CRASHING_MARKDOWN = '# Notes\n\n- "The users that are active are counted every d→ hurl\n'
+#: Two lines Probe 0.6.0-rc341 aborted on (signal 6, the whole search lost)
+#: when it shortened a matched block's summary by byte count: a Markdown list
+#: line cut at byte 50 with a long dash across that byte, and a one-line YAML
+#: ``key: value`` cut at byte 77 with a pound sign across it. Later releases
+#: cut at a character boundary, so both are searched and returned.
+_MARKDOWN_LIST_LINE = "- The users that are active are counted every day\u2014at noon\n"
+_YAML_PAIR_LINE = (
+    "active_users_note: The users that are active are counted every day, "
+    "up to a \u00a3700 fee each day\n"
+)
+_PROBE_CRASHING_MARKDOWN = "# Notes\n\n" + _MARKDOWN_LIST_LINE
 
 
-@pytest.mark.parametrize("name", ["notes.md", "notes.markdown"])
-def test_a_probe_crash_on_markdown_is_searched_again_without_it(
-    repo: Path, name: str
+def test_the_two_lines_put_a_character_across_the_cut() -> None:
+    markdown = _MARKDOWN_LIST_LINE.encode("utf-8")
+    dash = markdown.index("\u2014".encode("utf-8"))
+    assert dash < 50 < dash + 3 and len(markdown.rstrip()) > 50
+    yaml = _YAML_PAIR_LINE.encode("utf-8")
+    pound = yaml.index("\u00a3".encode("utf-8"))
+    assert pound < 77 < pound + 2 and len(yaml.rstrip()) > 80
+
+
+@pytest.mark.parametrize(
+    "name, text",
+    [
+        ("docs/notes.md", _PROBE_CRASHING_MARKDOWN),
+        ("docs/notes.markdown", _PROBE_CRASHING_MARKDOWN),
+        ("config/limits.yaml", _YAML_PAIR_LINE),
+    ],
+)
+def test_lines_that_aborted_older_probe_are_searched_and_returned(
+    repo: Path, name: str, text: str
 ) -> None:
-    (repo / "docs").mkdir()
-    (repo / "docs" / name).write_text(_PROBE_CRASHING_MARKDOWN, encoding="utf-8")
+    (repo / name).parent.mkdir(parents=True, exist_ok=True)
+    (repo / name).write_text(text, encoding="utf-8")
     before = _tree_state(repo)
-    answer = code_search.run("search", repo, query="count active users")
-    assert answer["status"] == "partial", answer
-    assert any("Markdown files were left out" in r for r in answer["truncation"]), answer
-    assert any("panicked" in line for line in answer["diagnostics"]), answer
-    paths = {r["path"] for r in answer["results"]}
-    assert "src/users.py" in paths and not any(p.startswith("docs/") for p in paths)
+    whole = code_search.run("search", repo, query="count active users")
+    assert whole["status"] == "ok", whole
+    assert whole["truncation"] == [], whole
+    assert not any("panicked" in line for line in whole["diagnostics"]), whole
+    assert "src/users.py" in {r["path"] for r in whole["results"]}, whole
+    # The file's own folder: the block that held the line is returned.
+    folder = code_search.run("search", repo, query="count active users", path=name.split("/")[0])
+    assert folder["status"] == "ok", folder
+    assert name in {r["path"] for r in folder["results"]}, folder
     assert _tree_state(repo) == before
 
 
 def test_markdown_without_the_crash_is_still_searched(repo: Path) -> None:
     (repo / "docs").mkdir()
     (repo / "docs" / "notes.md").write_text(
-        _PROBE_CRASHING_MARKDOWN.replace("→", "->"), encoding="utf-8"
+        _PROBE_CRASHING_MARKDOWN.replace("\u2014", "-"), encoding="utf-8"
     )
     answer = code_search.run("search", repo, query="count active users")
     assert answer["status"] == "ok", answer
@@ -657,6 +684,64 @@ def test_genuinely_empty_ast_grep_output_is_no_matches(
     monkeypatch.setattr(code_search, "toolkit", lambda: _fake_toolkit(script))
     answer = code_search.run("pattern", repo, pattern="$X", language="python")
     assert answer["status"] == "no_matches"
+
+
+#: One block in Probe's JSON shape, for the stand-in Probe below.
+_PROBE_ONE_BLOCK = json.dumps({
+    "results": [{"file": "src/users.py", "lines": [8, 9], "code": "def count_active(store):",
+                 "bm25_score": 1.0, "node_type": "function_definition",
+                 "language": "python", "matched_keywords": ["count"]}],
+    "limits": {"max_bytes": 1048576, "total_bytes": 24, "max_results": 20,
+               "max_tokens": None, "total_tokens": 0},
+})
+
+
+def _aborting_probe(tmp_path: Path, panic_file: str) -> tuple[Path, Path]:
+    """A stand-in Probe that, unless run with the Markdown ignores, prints a
+    panic naming ``panic_file`` and stops itself with SIGABRT, as Probe
+    0.6.0-rc341 did; with them it prints one block. Each call's arguments go
+    on one line of the returned log."""
+    calls = tmp_path / "calls.log"
+    script = _fake_program(
+        tmp_path,
+        f'printf "%s\\n" "$*" >> "{calls}"\n'
+        'case "$*" in\n'
+        '  *"--ignore *.md --ignore *.markdown") ;;\n'
+        "  *) echo \"thread '<unnamed>' (7) panicked at src/language/"
+        f"{panic_file}:240:69:\" >&2\n"
+        "     echo 'end byte index 50 is not a char boundary' >&2\n"
+        "     kill -ABRT $$ ;;\n"
+        "esac\n"
+        f"echo '{_PROBE_ONE_BLOCK}'\n",
+    )
+    return script, calls
+
+
+def test_a_markdown_abort_is_searched_again_without_markdown(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    script, calls = _aborting_probe(tmp_path, "markdown.rs")
+    monkeypatch.setattr(code_search, "toolkit", lambda: _fake_toolkit(script))
+    answer = code_search.run("search", repo, query="count active users")
+    first, second = calls.read_text().splitlines()
+    assert "--ignore" not in first
+    assert second == first + " --ignore *.md --ignore *.markdown"
+    assert answer["status"] == "partial", answer
+    assert any("Markdown files were left out" in r for r in answer["truncation"]), answer
+    assert any("panicked at src/language/markdown.rs" in d for d in answer["diagnostics"])
+    assert [r["path"] for r in answer["results"]] == ["src/users.py"]
+
+
+def test_an_abort_elsewhere_is_not_searched_again(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    script, calls = _aborting_probe(tmp_path, "yaml.rs")
+    monkeypatch.setattr(code_search, "toolkit", lambda: _fake_toolkit(script))
+    answer = code_search.run("search", repo, query="count active users")
+    assert len(calls.read_text().splitlines()) == 1
+    assert answer["status"] == "tool_error", answer
+    assert answer["note"] == "Probe's output was not JSON (exit -6)"
+    assert not any("Markdown files were left out" in r for r in answer["truncation"])
 
 
 def test_every_answer_fits_its_character_limit(repo: Path) -> None:
