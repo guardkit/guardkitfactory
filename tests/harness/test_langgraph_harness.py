@@ -2395,7 +2395,7 @@ def test_read_only_coach_graph_gets_code_search_but_no_todo_list(
     assert [tool.name for tool in kwargs["tools"]] == list(TOOL_NAMES)
     # The allowlist, then the tool limit (the build reviewer design of 29
     # October 2026); no todo list.
-    middleware, limit = kwargs["middleware"]
+    middleware, _first, limit = kwargs["middleware"]
     assert isinstance(middleware, _AllowedToolsMiddleware)
     assert isinstance(limit, ToolLoopGuardMiddleware)
     # The read-only reviewers keep the turn and repeat limits (15 November
@@ -2501,7 +2501,7 @@ def test_the_tool_using_graph_has_the_cut_off_only_and_so_does_its_helper(
     kwargs = create.call_args.kwargs
     # 23 November 2026: the end review's graph also retries a refused
     # attachment once without it (refused_attachments), and so does its helper.
-    todo, guard, refused = kwargs["middleware"]
+    todo, _first, guard, refused = kwargs["middleware"]
     assert isinstance(todo, TodoListMiddleware)
     assert isinstance(guard, ToolLoopGuardMiddleware)
     assert guard.deadline == 123.0
@@ -2511,7 +2511,7 @@ def test_the_tool_using_graph_has_the_cut_off_only_and_so_does_its_helper(
     # cut-off: deepagents does not pass the caller's middleware on to it.
     (helper,) = kwargs["subagents"]
     assert helper["name"] == "general-purpose"
-    helper_guard, helper_refused = helper["middleware"]
+    _helper_first, helper_guard, helper_refused = helper["middleware"]
     assert isinstance(helper_guard, ToolLoopGuardMiddleware)
     assert helper_guard.deadline == 123.0
     assert helper_guard.limits is False
@@ -2592,13 +2592,13 @@ def test_the_review_clock_is_added_only_when_asked_for(tmp_path: Path) -> None:
     with patch("guardkitfactory.harness.langgraph_harness.create_deep_agent") as create:
         harness._create_agent(role="coach", cwd=worktree, resolved_model="m", deadline=123.0)
     kwargs = create.call_args.kwargs
-    _todo, guard, clock, _refused = kwargs["middleware"]
+    _todo, _first, guard, clock, _refused = kwargs["middleware"]
     assert isinstance(guard, ToolLoopGuardMiddleware) and guard.deadline == 123.0
     assert isinstance(clock, ReviewClockMiddleware)
     assert clock.deadline == 123.0
     assert clock.command_seconds == 600  # the backend's own command limit
     (helper,) = kwargs["subagents"]
-    _guard, helper_clock, _refused = helper["middleware"]
+    _helper_first, _guard, helper_clock, _refused = helper["middleware"]
     assert isinstance(helper_clock, ReviewClockMiddleware) and helper_clock is not clock
 
     # No cut-off, or a read-only pass: no clock, even when asked for.
@@ -2612,7 +2612,7 @@ def test_the_review_clock_is_added_only_when_asked_for(tmp_path: Path) -> None:
     plain = LangGraphHarness(model="ignored", backend=build_autobuild_backend(worktree))
     with patch("guardkitfactory.harness.langgraph_harness.create_deep_agent") as create:
         plain._create_agent(role="coach", cwd=worktree, resolved_model="m", deadline=123.0)
-    assert len(create.call_args.kwargs["middleware"]) == 3
+    assert len(create.call_args.kwargs["middleware"]) == 4
 
 
 @pytest.mark.parametrize("seconds_left", [3.0, -1.0])

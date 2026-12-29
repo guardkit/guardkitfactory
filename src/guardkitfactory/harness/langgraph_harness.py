@@ -75,6 +75,7 @@ from guardkitfactory.harness.extractors import (
     extract_last_ai_message,
     extract_last_ai_reasoning,
 )
+from guardkitfactory.harness.first_message import KeepFirstMessageMiddleware
 from guardkitfactory.harness.http_clients import (
     create_chat_openai,
     with_invocation_clients,
@@ -1076,9 +1077,13 @@ class LangGraphHarness(HarnessAdapter):
                     # only the tools offered. The limit (the build reviewer
                     # design of 29 October 2026): 40 tool-using model turns or
                     # a repeated identical call, then the tools are withdrawn
-                    # and the answer asked for (``tool_loop``).
+                    # and the answer asked for (``tool_loop``). 28 December 2026:
+                    # the first message is kept through a shortened conversation
+                    # (``first_message``), ahead of the limit, which may write
+                    # the conversation out as text.
                     middleware=[
                         _AllowedToolsMiddleware(allowed=allowed_tools),
+                        KeepFirstMessageMiddleware(),
                         ToolLoopGuardMiddleware(deadline=deadline),
                     ],
                     backend=self.backend,
@@ -1104,8 +1109,12 @@ class LangGraphHarness(HarnessAdapter):
             # (``refused_attachments``); the helper gets its own copy.
             # 24 November 2026: with ``review_clock`` each graph also gets its
             # own clock (``review_clock``), with the same cut-off.
+            # 28 December 2026: each graph keeps its first message through a
+            # shortened conversation (``first_message``), ahead of the cut-off,
+            # which may write the conversation out as text.
             middleware: list[AgentMiddleware[Any, Any, Any]] = [
                 TodoListMiddleware(),
+                KeepFirstMessageMiddleware(),
                 ToolLoopGuardMiddleware(deadline=deadline, limits=False),
                 *self._review_clock(deadline),
                 RefusedAttachmentMiddleware(),
@@ -1118,6 +1127,7 @@ class LangGraphHarness(HarnessAdapter):
                     {
                         **GENERAL_PURPOSE_SUBAGENT,
                         "middleware": [
+                            KeepFirstMessageMiddleware(),
                             ToolLoopGuardMiddleware(deadline=deadline, limits=False),
                             *self._review_clock(deadline),
                             RefusedAttachmentMiddleware(),
